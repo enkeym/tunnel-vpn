@@ -8,6 +8,7 @@
 import base64
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -948,9 +949,21 @@ def test_программы_основного_отдельным_правило
 
     rules = _load(tmp_path / "bypass.json")["rules"]
     assert rules[-1] == {"process_path_regex":
-                         ["(?i)^C:\\\\Program Files\\\\App \\(x86\\)\\\\a\\.exe$"]}
+                         ["(?i)^C:\\\\Program Files\\\\App \\(x86\\)\\\\a\\.exe$",
+                          "(?i)(^|.*\\\\)a\\.exe$"]}
     assert all("process_path_regex" not in r for r in rules[:-1])
     assert main["route"]["find_process"] is True
+
+
+def test_программа_переживает_обновление_в_другой_папке(build, tmp_path):
+    build(_with_apps(
+        THREE, "home", ["C:/Users/u/AppData/Local/Discord/app-1.0.9001/Discord.exe"]))
+
+    patterns = _load(tmp_path / "bypass.json")["rules"][-1]["process_path_regex"]
+    updated = "C:\\Users\\u\\AppData\\Local\\Discord\\app-1.0.9002\\Discord.exe"
+    assert any(re.fullmatch(p, updated, re.IGNORECASE) for p in patterns)
+    assert not any(re.fullmatch(p, "C:\\Other\\notdiscord.exe", re.IGNORECASE)
+                   for p in patterns)
 
 
 def test_без_программ_процесс_не_ищется(build, tmp_path):
@@ -977,7 +990,8 @@ def test_программы_туннеля_по_списку_пускаются_
 
     rules = _load(tmp_path / "rules-lab.json")["rules"]
     assert rules[-1] == {"process_path_regex":
-                         ["(?i)^C:\\\\Program Files\\\\App \\(x86\\)\\\\a\\.exe$"]}
+                         ["(?i)^C:\\\\Program Files\\\\App \\(x86\\)\\\\a\\.exe$",
+                          "(?i)(^|.*\\\\)a\\.exe$"]}
     assert rules[0] == {"ip_cidr": ["172.20.0.0/16", "203.0.113.9/32"]}
     assert main["route"]["find_process"] is True
 
@@ -1011,7 +1025,7 @@ def test_первая_программа_полный_перезапуск_сл�
 
     assert tunnel._fixed(first) != tunnel._fixed(main)
     assert tunnel._fixed(second) == tunnel._fixed(first)
-    assert sets["bypass"]["rules"][-1]["process_path_regex"][1] == "(?i)^D:\\\\b\\.exe$"
+    assert sets["bypass"]["rules"][-1]["process_path_regex"][-1] == "(?i)(^|.*\\\\)b\\.exe$"
 
 
 def test_испорченный_конфиг_выключенного_сборку_не_держит(build):

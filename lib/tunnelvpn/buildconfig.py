@@ -19,6 +19,7 @@ state/run/tunnel-<id>.json — по процессу на туннель, каж
 
 import ipaddress
 import json
+import ntpath
 import socket
 import os
 import re
@@ -591,7 +592,19 @@ def app_rule(apps):
     """
     if not apps:
         return None
-    return {"process_path_regex": ["(?i)^" + _RE2_SPECIAL.sub(r"\\\1", p) + "$" for p in apps]}
+    patterns = []
+    for p in apps:
+        patterns.extend([
+            "(?i)^" + _RE2_SPECIAL.sub(r"\\\1", p) + "$",
+            r"(?i)(^|.*\\)" + _RE2_SPECIAL.sub(r"\\\1", ntpath.basename(p)) + "$",
+        ])
+    unique = []
+    seen = set()
+    for pattern in patterns:
+        if pattern.lower() not in seen:
+            seen.add(pattern.lower())
+            unique.append(pattern)
+    return {"process_path_regex": unique}
 
 
 def off_endpoint(domains, host):
