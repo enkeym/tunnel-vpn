@@ -73,6 +73,8 @@ DELAY_FALLBACK_URL = "https://connectivitycheck.gstatic.com/generate_204"
 
 # Ответ start, брошенного по cancel: «Выключить» пришло посреди включения.
 CANCELLED = "отменено: выключаю"
+NO_ROUTE = "нет маршрута по умолчанию — сеть не поднята?"
+ROUTE_UNKNOWN = "не удалось получить маршрут по умолчанию — WMI не ответил"
 
 # Сколько ждём реальный адрес от запуска запроса. Обычно он приходит за
 # доли секунды; на плохой сети один сервис висел до 15 с и держал всё
@@ -175,6 +177,7 @@ class Tunnel:
         self.profile = None
         # kill_switch из tunnels.json, каким away() прочёл его в последний раз.
         self.kill_switch = False
+        self.guarded = None
         # Индекс нашего tun, каким мы его запомнили. Нужен уборке после того,
         # как интерфейс исчез, а журнал уже удалён.
         self._tun_hint = None
@@ -182,6 +185,7 @@ class Tunnel:
         # завязаны host-маршруты пиров и адрес корп-сервера: служба сверяет
         # их с текущим аплинком и при смене сети переподключается.
         self.uplink = None
+        self.start_route = ""
         # Пир → [сколько проверок (trial) держат поставленный ими
         # host-маршрут, его шлюз]: у двух туннелей бывает один сервер, и закончившая первой сняла бы
         # маршрут из-под второй — её пакеты ушли бы в tun.
@@ -213,7 +217,13 @@ class Tunnel:
         set-kill-switch, иначе перетёр бы новое значение. Испорчен tunnels.json — прежнее
         значение: посреди правки файла kill-switch не должен пускать напрямую."""
         if self.main is None:
-            return buildconfig.DIRECT_TAG
+            try:
+                guard = tunnels.guard_main(tunnels.load())
+                self.guarded = bool(guard)
+            except (OSError, ValueError):
+                return (buildconfig.DIRECT_TAG if self.guarded is False
+                        else buildconfig.BLOCK_TAG)
+            return buildconfig.BLOCK_TAG if guard else buildconfig.DIRECT_TAG
         try:
             self.kill_switch = tunnels.load()["kill_switch"]
         except (OSError, ValueError):
@@ -363,6 +373,7 @@ class Tunnel:
         profile — конфиг основного туннеля: становится его active в
         tunnels.json. Пустой — тот, что там уже выбран.
         """
+        self.start_route = ""
         paths.ensure_dirs()
         try:
             data = tunnels.load()
@@ -382,8 +393,13 @@ class Tunnel:
         running = (self.proc is not None and self.proc.poll() is None
                    and want == self.profile
                    and winnet.tun_index(paths.TUN_IP) is not None)
-        if not running and not winnet.default_route()[1]:
-            return "нет маршрута по умолчанию — сеть не поднята?"
+        route, _idx, _gw = winnet.route_status()
+        if not running and route == winnet.ROUTE_FAILED:
+            self.start_route = winnet.ROUTE_FAILED
+            return ROUTE_UNKNOWN
+        if not running and route == winnet.ROUTE_NONE:
+            self.start_route = winnet.ROUTE_NONE
+            return NO_ROUTE
         # Реальный адрес спрашиваем в фоне, пока собирается и проверяется
         # конфиг: туннеля ещё нет, ответ придёт мимо него.
         real_ip = []
@@ -485,9 +501,13 @@ class Tunnel:
 
         # Шлюз по умолчанию определяем ДО старта, пока туннель не перебил
         # маршруты. Ничего не захардкожено: работает и на Wi-Fi, и на раздаче.
-        up_idx, gw = winnet.default_route()
-        if not gw:
-            return "нет маршрута по умолчанию — сеть не поднята?"
+        route, up_idx, gw = winnet.route_status()
+        if route == winnet.ROUTE_FAILED:
+            self.start_route = winnet.ROUTE_FAILED
+            return ROUTE_UNKNOWN
+        if route != winnet.ROUTE_OK:
+            self.start_route = winnet.ROUTE_NONE
+            return NO_ROUTE
         self.log(f"→ аплинк: интерфейс {up_idx}, шлюз {gw}")
 
         # До старта туннеля: иначе первые же запросы браузера уйдут по v6 мимо.

@@ -45,8 +45,20 @@ class FakeNet:
     def v6_blocked(self):
         return False
 
+    route_error = ""
+    ROUTE_OK = getattr(winnet, "ROUTE_OK", "ok")
+    ROUTE_NONE = getattr(winnet, "ROUTE_NONE", "none")
+    ROUTE_FAILED = getattr(winnet, "ROUTE_FAILED", "failed")
+
     def default_route(self):
         return 18, "192.168.0.1"
+
+    def route_status(self):
+        if self.route_error:
+            return self.ROUTE_FAILED, None, ""
+        idx, gw = self.default_route()
+        state = self.ROUTE_OK if gw else self.ROUTE_NONE
+        return state, idx, gw
 
     def v6_block(self, _idx):
         return True
@@ -249,6 +261,24 @@ def test_нет_шлюза_не_ставит_системную_блокиров
     assert tun.start() == "нет маршрута по умолчанию — сеть не поднята?"
     assert wfp.rules == []
     assert seen["started"] == []
+
+
+def test_start_distinguishes_wmi_failure_from_no_route(env, monkeypatch, wfp):
+    tun, _build, seen = env
+    net = seen["net"]
+    net.default_route = lambda: (None, "")
+
+    no_route = tun.start()
+    assert no_route
+    assert seen["started"] == []
+    assert wfp.rules == []
+
+    net.route_error = "WMI: отказ"
+    assert net.default_route() == (None, "")
+    wmi_failed = tun.start()
+    assert wmi_failed and wmi_failed != no_route
+    assert seen["started"] == []
+    assert wfp.rules == []
 
 
 def test_адрес_спрашивается_пока_собирается_конфиг(env, monkeypatch):

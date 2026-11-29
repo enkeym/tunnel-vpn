@@ -19,6 +19,7 @@ PowerShell не запускается вовсе: не ответил WMI — �
 """
 
 import ctypes
+import json
 import os
 import queue
 import random
@@ -26,6 +27,8 @@ import re
 import socket
 import struct
 import threading
+
+from . import settings, update
 
 # Последняя причина, по которой запрос не удался. Наружу ошибки не летят:
 # уборка обязана доходить до конца даже тогда, когда всё вокруг уже сломано,
@@ -114,6 +117,31 @@ def _is_tun_hop(next_hop):
 
 # ------------------------------------------------------------- маршруты
 
+ROUTE_OK = "ok"
+ROUTE_NONE = "none"
+ROUTE_FAILED = "failed"
+
+
+def route_status():
+    rows = _query("SELECT InterfaceIndex,NextHop,RouteMetric FROM MSFT_NetRoute"
+                  " WHERE DestinationPrefix='0.0.0.0/0'",
+                  ("InterfaceIndex", "NextHop", "RouteMetric"))
+    if rows is None:
+        return ROUTE_FAILED, None, ""
+    rows = [r for r in rows
+            if r.get("NextHop") not in (None, "", "0.0.0.0")
+            and not _is_tun_hop(r.get("NextHop"))]
+    metrics = _interface_metrics()
+    if metrics is not None:
+        rows = [r for r in rows if r.get("InterfaceIndex") in metrics]
+    if not rows:
+        return ROUTE_NONE, None, ""
+    metrics = metrics or {}
+    best = min(rows, key=lambda r: (r.get("RouteMetric") or 0)
+               + metrics.get(r.get("InterfaceIndex"), 0))
+    return ROUTE_OK, best.get("InterfaceIndex"), best.get("NextHop", "")
+
+
 def default_route():
     """(индекс интерфейса, шлюз) активного аплинка, или (None, '').
 
@@ -127,21 +155,8 @@ def default_route():
     Wi-Fi маршрут по умолчанию остаётся в таблице, и кабель с метрикой
     поменьше выигрывал у живого Wi-Fi — сторож не видел смены сети.
     """
-    rows = _query("SELECT InterfaceIndex,NextHop,RouteMetric FROM MSFT_NetRoute"
-                  " WHERE DestinationPrefix='0.0.0.0/0'",
-                  ("InterfaceIndex", "NextHop", "RouteMetric")) or []
-    rows = [r for r in rows
-            if r.get("NextHop") not in (None, "", "0.0.0.0")
-            and not _is_tun_hop(r.get("NextHop"))]
-    metrics = _interface_metrics()
-    if metrics is not None:
-        rows = [r for r in rows if r.get("InterfaceIndex") in metrics]
-    if not rows:
-        return None, ""
-    metrics = metrics or {}
-    best = min(rows, key=lambda r: (r.get("RouteMetric") or 0)
-               + metrics.get(r.get("InterfaceIndex"), 0))
-    return best.get("InterfaceIndex"), best.get("NextHop", "")
+    _state, idx, gw = route_status()
+    return idx, gw
 
 
 def _interface_metrics():
@@ -551,6 +566,73 @@ def _interface_alias(if_index):
     return rows[0].get("InterfaceAlias", "") if rows else ""
 
 
+_V6_FIND_PS = """$ErrorActionPreference = 'Stop'
+try {{
+    $rule = @(Get-NetFirewallRule -Name {name} -ErrorAction SilentlyContinue)
+    if ($rule.Count -eq 0) {{
+        $rule = @(Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue)
+    }}
+    if ($rule.Count -eq 0) {{
+        [pscustomobject]@{{state = 'missing'}} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $filters = @($rule[0] | Get-NetFirewallInterfaceFilter -ErrorAction Stop)
+    if ($filters.Count -eq 0) {{
+        [pscustomobject]@{{state = 'global'}} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    [pscustomobject]@{{
+        state = 'found'
+        name = [string]$rule[0].Name
+        aliases = @($filters | ForEach-Object {{ @($_.InterfaceAlias) }})
+    }} | ConvertTo-Json -Compress
+}} catch {{
+    [pscustomobject]@{{state = 'error'; error = [string]$_.Exception.Message}} |
+        ConvertTo-Json -Compress
+    exit 1
+}}
+"""
+
+_V6_SET_PS = """$ErrorActionPreference = 'Stop'
+try {{
+    $rule = Get-NetFirewallRule -Name {name} -ErrorAction Stop
+    $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop |
+        Set-NetFirewallInterfaceFilter -InterfaceAlias {alias} -ErrorAction Stop
+    [pscustomobject]@{{state = 'updated'}} | ConvertTo-Json -Compress
+}} catch {{
+    [pscustomobject]@{{state = 'error'; error = [string]$_.Exception.Message}} |
+        ConvertTo-Json -Compress
+    exit 1
+}}
+"""
+
+
+def _v6_json(script):
+    r = settings._run([update._powershell(), *update._PS_ARGS,
+                       "-EncodedCommand", update._encode(script)], timeout=60)
+    if r is None:
+        return {"state": "error", "error": "PowerShell не запустился"}
+    try:
+        data = json.loads(r.stdout.decode("utf-8-sig", "replace"))
+    except ValueError:
+        data = {}
+    if r.returncode != 0 or not isinstance(data, dict):
+        error = data.get("error") if isinstance(data, dict) else ""
+        if not error:
+            error = r.stderr.decode("utf-8", "replace").strip()
+        return {"state": "error", "error": error or "PowerShell ответил не то"}
+    return data
+
+
+def _v6_aliases(data):
+    aliases = data.get("aliases")
+    if isinstance(aliases, str):
+        aliases = [aliases]
+    if not isinstance(aliases, list):
+        return []
+    return [alias for alias in aliases if isinstance(alias, str)]
+
+
 def v6_block(uplink_index):
     """Блокирует исходящий IPv6 через физический аплинк. Идемпотентно.
 
@@ -560,9 +642,28 @@ def v6_block(uplink_index):
     """
     global last_error
     last_error = ""
+    alias = _interface_alias(uplink_index)
+    found = _v6_json(_V6_FIND_PS.format(name=update._q(V6_RULE)))
+    if found.get("state") == "global":
+        return True
+    if found.get("state") == "found":
+        if not alias or alias in _v6_aliases(found):
+            return True
+        name = found.get("name")
+        result = _v6_json(_V6_SET_PS.format(
+            name=update._q(name if isinstance(name, str) and name else V6_RULE),
+            alias=update._q(alias)))
+        if result.get("state") == "updated":
+            return True
+        last_error = ("брандмауэр: правило IPv6 не переведено на "
+                      f"«{alias}»: {result.get('error') or 'без причины'}")
+        return False
+    if found.get("state") != "missing":
+        last_error = ("брандмауэр: правило IPv6 не проверено: "
+                      f"{found.get('error') or 'без причины'}")
+        return False
     if v6_blocked():
         return True
-    alias = _interface_alias(uplink_index)
     try:
         import win32com.client
         fw = _firewall()

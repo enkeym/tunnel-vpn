@@ -6,16 +6,18 @@ Core без службы: туннель — заглушка, аплинк кл
 
 import inspect
 import json
+import os
 import threading
 import types
 
 import pytest
 
 from conftest import SyncThread
-from tunnelvpn import buildconfig, probe, service, tunnel, tunnels
+from tunnelvpn import buildconfig, killguard, paths, probe, service, tunnel, tunnels
 
 OFFICE = (12, "192.168.19.1")
 HOME = (7, "192.168.0.1")
+GUARD_TRIES = 3
 # Выход через основной туннель home.
 HOME_VIA = buildconfig.via_tag("home")
 
@@ -144,8 +146,14 @@ def _core(monkeypatch):
     monkeypatch.setattr(core.prober, "probe_fast", lambda: None)
     monkeypatch.setattr(probe.Prober, "current_profile", staticmethod(lambda: "p"))
     monkeypatch.setattr(service, "RECONNECT_GAP", 0.0)
-    monkeypatch.setattr(service.winnet, "default_route", lambda: (
-        core.prober.snapshot()["iface"], core.prober.snapshot()["gw"]))
+    def route():
+        st = core.prober.snapshot()
+        gw = st["gw"]
+        state = service.winnet.ROUTE_OK if gw else service.winnet.ROUTE_NONE
+        return state, st["iface"], gw
+    monkeypatch.setattr(service.winnet, "default_route",
+                        lambda: route()[1:])
+    monkeypatch.setattr(service.winnet, "route_status", route)
     # Новая сеть пропускает трафик, пока тест не скажет иначе: без сокетов наружу.
     monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: True)
     _net(core, OFFICE)
@@ -374,6 +382,324 @@ def test_поднялся_на_повторе_повторы_прекращаю�
     assert core._retry_left == 0
 
 
+def test_guarded_reconnect_keeps_filters_through_failure(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.11"])
+    killguard.apply(data, 42)
+    before = list(wfp.rules)
+    assert before
+
+    core.tunnel.fail = True
+    _net(core, HOME)
+    _rounds(core, service.UPLINK_SETTLE + service.RECONNECT_TRIES * 3)
+
+    assert core.tunnel.starts >= 1 + service.RECONNECT_TRIES
+    assert core.tunnel.uplink is None
+    assert wfp.rules == before
+
+
+def test_guarded_retry_recovers_on_same_uplink(monkeypatch):
+    core = _core(monkeypatch)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    core.tunnel.uplink = None
+    core._retry_left = service.RECONNECT_TRIES
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: False)
+    monkeypatch.setattr(service.winnet, "iface_addrs", lambda _idx: [])
+
+    state = _rounds(core, 2)
+    assert core.tunnel.starts == 0
+    assert core._retry_left == service.RECONNECT_TRIES
+
+    monkeypatch.setattr(service.winnet, "iface_addrs", lambda _idx: ["192.168.0.10"])
+    core.tunnel.fail = True
+    state = _rounds(core, 1, state)
+    assert core.tunnel.starts == 1
+    assert core._retry_left == service.RECONNECT_TRIES - 1
+
+    core.tunnel.fail = False
+    _rounds(core, 1, state)
+    assert core.tunnel.starts == 2
+    assert core.tunnel.uplink == HOME
+    assert core._retry_left == 0
+
+
+def test_guarded_watch_recovers_on_changed_uplink(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    killguard.apply(data, 42)
+    before = list(wfp.rules)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: False)
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+
+    _net(core, (HOME[0], ""))
+    state = _rounds(core, service.UPLINK_SETTLE + 1)
+    assert core.tunnel.starts == 0
+    assert core.tunnel.uplink == OFFICE
+
+    _net(core, HOME)
+    state = _rounds(core, service.UPLINK_SETTLE - 1, state)
+    assert core.tunnel.starts == 0
+
+    _rounds(core, 1, state)
+    assert core.tunnel.starts == 1
+    assert core.tunnel.uplink == HOME
+    assert wfp.rules == before
+
+
+def test_unguarded_retry_respects_tcp_readiness(monkeypatch):
+    core = _core(monkeypatch)
+    data = {"kill_switch": False, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    core.tunnel.uplink = None
+    core._retry_left = service.RECONNECT_TRIES
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    ready = {HOME[0]: False}
+    monkeypatch.setattr(service.winnet, "passes_traffic",
+                        lambda idx: ready[idx])
+
+    state = _rounds(core, 2)
+    assert core.tunnel.starts == 0
+    assert core._retry_left == service.RECONNECT_TRIES
+
+    ready[HOME[0]] = True
+    _rounds(core, 1, state)
+    assert core.tunnel.starts == 1
+    assert core.tunnel.uplink == HOME
+    assert core._retry_left == service.RECONNECT_TRIES - 1
+
+
+def test_stop_cancels_guarded_retry(monkeypatch):
+    core = _core(monkeypatch)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    core.tunnel.uplink = None
+    core._retry_left = service.RECONNECT_TRIES
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: False)
+    monkeypatch.setattr(service.winnet, "iface_addrs", lambda _idx: [])
+
+    state = _rounds(core, 2)
+    assert core.tunnel.starts == 0
+    assert core._retry_left == service.RECONNECT_TRIES
+
+    assert core._do_stop() == {"ok": True}
+    assert core._retry_left == 0
+
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    _rounds(core, service.RECONNECT_TRIES * 3, state)
+    assert core.tunnel.starts == 0
+    assert core.tunnel.uplink is None
+    assert core._retry_left == 0
+
+
+@pytest.mark.parametrize("mode", ["ready", "stop", "race"])
+def test_guarded_retry_rejects_stale_generation(monkeypatch, mode):
+    core = _core(monkeypatch)
+    data = _mains_data()
+    data["kill_switch"] = True
+    switched = _failover_env(core, monkeypatch, data)
+    core.tunnel.uplink = None
+    core._retry_left = service.RECONNECT_TRIES
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: False)
+    core.tunnel.fail = True
+    replaced, stopped, started = [], [], []
+    stop = None
+
+    if mode == "ready":
+        def ready(_idx):
+            if not replaced:
+                replaced.append(core._do_start(retries=1))
+            return ["192.168.0.10"]
+        monkeypatch.setattr(service.winnet, "iface_addrs", ready)
+    elif mode == "stop":
+        core._retry_left = 1
+        monkeypatch.setattr(service.winnet, "iface_addrs",
+                            lambda _idx: ["192.168.0.10"])
+        stop = threading.Thread(target=lambda: stopped.append(core._do_stop()),
+                                daemon=True)
+        real_stop = core.tunnel.stop
+
+        def stop_and_replace():
+            if not started:
+                started.append(True)
+                stop.start()
+                assert core.tunnel.cancel.wait(5)
+            return real_stop()
+
+        monkeypatch.setattr(core.tunnel, "stop", stop_and_replace)
+    else:
+        monkeypatch.setattr(service.winnet, "iface_addrs",
+                            lambda _idx: ["192.168.0.10"])
+        triggered = []
+
+        class RacyLock:
+            def __init__(self, real):
+                self.real = real
+
+            def locked(self):
+                return self.real.locked()
+
+            def acquire(self, *args, **kwargs):
+                if not triggered:
+                    triggered.append(True)
+                    replaced.append(core._do_start(retries=1))
+                return self.real.acquire(*args, **kwargs)
+
+            def release(self):
+                self.real.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.real.release()
+
+        reads = []
+
+        class RacyCore(service.Core):
+            def __getattribute__(self, name):
+                if name == "_retry_left" and not triggered:
+                    reads.append(True)
+                    lock = object.__getattribute__(self, "lock")
+                    if len(reads) > 1 and not lock.locked():
+                        triggered.append(True)
+                        replaced.append(object.__getattribute__(
+                            self, "_do_start")(retries=1))
+                return super().__getattribute__(name)
+
+        core.__class__ = RacyCore
+        core.lock = RacyLock(core.lock)
+
+    _rounds(core, 1)
+    if stop is not None:
+        stop.join(5)
+
+    assert core.tunnel.starts == 1
+    assert core.tunnel.uplink is None
+    assert switched == []
+    assert core._main_tried == frozenset()
+    if mode in ("ready", "race"):
+        assert replaced == [{"ok": False, "error": "не поднялся"}]
+        assert core._retry_left == 1
+    else:
+        assert stopped == [{"ok": True}]
+        assert core._retry_left == 0
+
+
+@pytest.mark.parametrize("mode", ["base", "busy", "stale", "stop"])
+def test_guarded_recovery_continues_after_retry_budget(monkeypatch, wfp, mode):
+    core = _core(monkeypatch)
+    clock = [100.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(service, "RECONNECT_GAP", 10.0)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(service.tunnels, "load", lambda: data)
+    monkeypatch.setattr(service.tunnels, "list_confs",
+                        lambda tid, proto="wg": ["c"])
+    killguard.apply(data, 42)
+    before = list(wfp.rules)
+    core.tunnel.uplink = None
+    core._retry_left = service.RECONNECT_TRIES
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: False)
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    core.tunnel.fail = True
+
+    def failover(verify=False, locked=False):
+        core._human += 1
+        if mode == "stale":
+            core._retry_left = 3
+        else:
+            core._retry_left = 0
+            core.tunnel.cancel.set()
+        return None
+
+    if mode in ("stale", "stop"):
+        monkeypatch.setattr(core, "_failover_main", failover)
+
+    state = (None, 0, 0.0)
+    if mode == "busy":
+        core.lock.acquire()
+        try:
+            state = core._watch_once(*state)
+        finally:
+            core.lock.release()
+        assert core.tunnel.starts == 0
+        assert core._retry_left == service.RECONNECT_TRIES
+
+    state = core._watch_once(*state)
+    assert core.tunnel.starts == 1
+    assert state[2] == clock[0] + service.RECONNECT_GAP
+
+    clock[0] = state[2]
+    state = core._watch_once(*state)
+    assert core.tunnel.starts == service.RECONNECT_TRIES
+    assert core.tunnel.uplink is None
+    assert data["tunnels"][0]["enabled"] is True
+    assert wfp.rules == before
+    assert core._guard_on()
+
+    if mode == "stale":
+        assert core._retry_left == 3
+        return
+
+    if mode == "stop":
+        assert core._retry_left == 0
+        started = core.tunnel.starts
+        _rounds(core, 2, (state[0], state[1], state[2] + service.RECONNECT_GAP))
+        assert core.tunnel.starts == started
+        assert core.tunnel.uplink is None
+        assert core._retry_left == 0
+        return
+
+    assert core._retry_left
+    assert state[2] == clock[0] + service.RECONNECT_GAP
+
+    started = core.tunnel.starts
+    state = core._watch_once(*state)
+    assert core.tunnel.starts == started
+
+    clock[0] = state[2]
+    core.tunnel.fail = False
+    state = core._watch_once(*state)
+    assert core.tunnel.starts == started + 1
+    assert core.tunnel.uplink == HOME
+    assert core._retry_left == 0
+    assert data["tunnels"][0]["enabled"] is True
+    assert wfp.rules == before
+    assert core._guard_on()
+
+
 def test_запасные_перебираются_после_ошибки_применения(monkeypatch):
     core = _core(monkeypatch)
     t = {"id": "home", "name": "Личный", "active": "old", "proto": "wg"}
@@ -451,6 +777,107 @@ def test_повторные_отказы_dns_ускоряют_обнаружен
     clock[0] += service.SILENT_FAST
     assert core._silent_main(core.tunnel.home, HOME_VIA)
     assert any("не отвечает" in line for line in core.logged)
+
+
+def test_guarded_unknown_exit_with_healthy_main_does_not_restart(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(probe, "TUN_DNS_EVERY", 100.0)
+    monkeypatch.setattr(core.prober, "check_now", lambda **kwargs: None)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    killguard.apply(data, 42)
+    before = list(wfp.rules)
+    core.tunnel.kill_switch = True
+    core.tunnel.out = HOME_VIA
+    core.prober._dns_ok = clock[0]
+    core.prober._dns_fails = service.DNS_FAIL_HITS
+    core.prober.set(check_seq=1, check_gen=core.prober.route_gen(),
+                    check_at=clock[0], exit_ip="", exit_state="unknown")
+    delays = []
+
+    def delay(tag, timeout_ms=3000, deadline=None):
+        delays.append(tag)
+        return 120
+
+    monkeypatch.setattr(core.tunnel, "delay", delay)
+    fallen = []
+    monkeypatch.setattr(core, "_fallback",
+                        lambda side: (fallen.append(side.tid), True)[1])
+
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+    clock[0] += service.SILENT_FAST
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+    clock[0] += service.SILENT_FAST
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+
+    assert delays == [HOME_VIA]
+    st = core.prober.snapshot()
+    assert st["exit_ip"] == ""
+    assert st["exit_state"] == "unknown"
+    assert core.tunnel.outs == []
+    assert core.tunnel.restarts == []
+    assert wfp.rules == before
+
+    clock[0] += service.SILENT_FAST
+    core._mind_sides([], [])
+    assert fallen == []
+    assert core.tunnel.outs == []
+    assert core.tunnel.restarts == []
+    assert core.prober.snapshot()["out"] == HOME_VIA
+    assert wfp.rules == before
+
+
+def test_guarded_unhealthy_main_still_recovers(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(probe, "TUN_DNS_EVERY", 100.0)
+    monkeypatch.setattr(core.prober, "check_now", lambda **kwargs: None)
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "active": "", "exclude_apps": []}]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    killguard.apply(data, 42)
+    before = list(wfp.rules)
+    core.tunnel.kill_switch = True
+    core.tunnel.out = HOME_VIA
+    core.prober.set(out=HOME_VIA)
+    core.prober._dns_ok = clock[0]
+    core.prober._dns_fails = service.DNS_FAIL_HITS
+    core.prober.set(check_seq=1, check_gen=core.prober.route_gen(),
+                    check_at=clock[0], exit_ip="", exit_state="unknown")
+    delays = []
+
+    def delay(tag, timeout_ms=3000, deadline=None):
+        delays.append(tag)
+        return None
+
+    monkeypatch.setattr(core.tunnel, "delay", delay)
+
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+    clock[0] = 1000.0 + service.SILENT_FAST - 0.001
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+    assert delays == []
+    assert core.tunnel.outs == []
+    assert core.tunnel.restarts == []
+
+    clock[0] = 1000.0 + service.SILENT_FAST
+    assert core._silent_main(core.tunnel.home, HOME_VIA)
+    core._mind_sides([], [])
+
+    assert delays == [HOME_VIA, HOME_VIA]
+    assert core.tunnel.outs == [buildconfig.BLOCK_TAG]
+    assert core.tunnel.restarts == ["home"]
+    assert core.prober.snapshot()["out"] == buildconfig.BLOCK_TAG
+    st = core.prober.snapshot()
+    assert st["exit_ip"] == ""
+    assert st["exit_state"] == "unknown"
+    assert wfp.rules == before
+    assert core._guard_on()
 
 
 def test_идущая_проверка_выхода_откладывает_увод_по_dns(monkeypatch):
@@ -877,6 +1304,169 @@ def test_автоподключение_без_сети_ждёт_шлюз_и_п�
 
     assert core.tunnel.starts == 2
     assert core.tunnel.uplink == HOME
+
+
+@pytest.mark.parametrize("failures", [1, 2, GUARD_TRIES])
+def test_startup_guard_cleanup_failure(monkeypatch, wfp, failures):
+    core = _core(monkeypatch)
+    core.tunnel.uplink = None
+    core.server = types.SimpleNamespace(serve_forever=lambda: None)
+
+    def thread(target, kwargs=None, daemon=None):
+        return types.SimpleNamespace(start=lambda: None)
+
+    monkeypatch.setattr(service, "threading",
+                        types.SimpleNamespace(Thread=thread, Event=threading.Event))
+    monkeypatch.setattr(service.winnet, "on_error", None)
+    monkeypatch.setattr(core, "_migrate", lambda: None)
+    monkeypatch.setattr(service.Core, "autostart_enabled", staticmethod(lambda: False))
+    wfp.rules = [("старое правило",)]
+    wfp.layer = True
+    wfp.clear_failures = failures
+
+    core.start()
+
+    expected = failures + 1 if failures < GUARD_TRIES else failures
+    assert wfp.clears == expected
+    if failures < GUARD_TRIES:
+        assert wfp.rules == []
+        assert core.last_error == ""
+        assert not any("не снят" in line for line in core.logged)
+    else:
+        assert wfp.rules == [("старое правило",)]
+        assert wfp.layer
+        assert core.last_error
+        assert any("не снят" in line for line in core.logged)
+        wfp.clear_failures = 0
+        assert core._release_guard() == ""
+        assert wfp.rules == []
+
+
+@pytest.mark.parametrize("scope", ["main", "list"])
+@pytest.mark.parametrize("protection",
+                         ["present", "absent", "failing",
+                          "partial-allow", "partial-block"])
+@pytest.mark.parametrize("outcome", ["recover", "stop"])
+def test_startup_keeps_existing_guard_during_autostart(
+        monkeypatch, wfp, tmp_path, scope, protection, outcome):
+    if scope == "main":
+        data = {"kill_switch": True, "tunnels": [
+            {"id": "home", "name": "Личный", "mode": "all", "enabled": True},
+            {"id": "work", "name": "Работа", "mode": "list", "enabled": False}]}
+    else:
+        data = {"kill_switch": True, "kill_switch_main": "home", "tunnels": [
+            {"id": "home", "name": "Личный", "mode": "all", "enabled": False},
+            {"id": "work", "name": "Работа", "mode": "list", "enabled": True}]}
+    core, _, _ = _start_only_env(monkeypatch, tmp_path, data)
+    core.server = types.SimpleNamespace(serve_forever=lambda: None)
+    started = []
+    attempts = []
+
+    def thread(target, args=(), kwargs=None, daemon=None):
+        return types.SimpleNamespace(
+            start=lambda: started.append((target, kwargs or {})))
+
+    monkeypatch.setattr(service, "threading",
+                        types.SimpleNamespace(Thread=thread, Event=threading.Event))
+    monkeypatch.setattr(service.winnet, "on_error", None)
+    monkeypatch.setattr(core, "_migrate", lambda: None)
+    monkeypatch.setattr(service.Core, "autostart_enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda idx: ["192.168.0.10"] if idx else [])
+
+    def guarded_start(profile):
+        attempts.append(profile)
+        if service.winnet.route_status()[0] != service.winnet.ROUTE_OK:
+            return tunnel.NO_ROUTE
+        err = _Tunnel.start(core.tunnel, profile)
+        if not err:
+            killguard.apply(tunnels.load(), 42)
+        return err
+
+    monkeypatch.setattr(core.tunnel, "start", guarded_start)
+    if protection == "present":
+        killguard.apply(tunnels.load(), 42)
+    elif protection == "failing":
+        wfp.failure = True
+    elif protection == "partial-allow":
+        wfp.add(killguard.LAYERS[0], killguard.PERMIT)
+    elif protection == "partial-block":
+        wfp.add(killguard.LAYERS[0], killguard.BLOCK)
+    wfp.trace.clear()
+
+    core.start()
+    if protection == "absent":
+        assert wfp.present()
+        adds = [entry for entry in wfp.trace if entry[0] == "add"]
+        assert any(action == killguard.BLOCK and count == 0
+                   for _, _, action, count in adds)
+        assert not any(action == killguard.PERMIT and count == 0
+                       for _, _, action, count in adds)
+    elif protection in ("partial-allow", "partial-block"):
+        assert wfp.present()
+        assert wfp.trace[0][0] == "clear"
+        blocks = {(layer, action) for layer, action, conditions in wfp.rules
+                  if action == killguard.BLOCK and not conditions}
+        assert {(layer, killguard.BLOCK) for layer in killguard.LAYERS} <= blocks
+        assert not any(action == killguard.PERMIT and not conditions
+                       for _, action, conditions in wfp.rules)
+    elif protection == "failing":
+        assert not wfp.present()
+        assert core.last_error == "Не удалось установить системную блокировку трафика"
+        assert any("не установлена" in line for line in core.logged)
+        assert not any("сохранена" in line for line in core.logged)
+        assert sum(kind == "clear" for kind, *_ in wfp.trace) == service.START_GUARD_TRIES
+        assert tunnels.load()["kill_switch"] is True
+        if scope == "list":
+            assert tunnels.load()["kill_switch_main"] == "home"
+    else:
+        assert wfp.present()
+        assert wfp.trace == []
+
+    target, kwargs = started[-1]
+    assert kwargs["keep_guard"] is True
+    _net(core, (None, ""))
+    assert target(**kwargs)["ok"] is False
+    assert attempts == [""]
+    assert wfp.present() is (protection != "failing")
+    if protection == "present":
+        assert wfp.trace == []
+    assert core.last_error
+    assert core._retry_left
+
+    state = _rounds(core, service.UPLINK_SETTLE * 3)
+    if protection == "present":
+        assert wfp.trace == []
+    assert wfp.present() is (protection != "failing")
+    if outcome == "stop":
+        assert core._stop_locked(release_guard=True)["ok"]
+        assert core._retry_left == 0
+        assert not wfp.present()
+        assert wfp.trace[-1][0] == "clear"
+        if protection == "present":
+            assert [kind for kind, *_ in wfp.trace] == ["clear"]
+        _net(core, HOME)
+        _rounds(core, 2, state)
+        assert attempts == [""]
+        assert not wfp.present()
+        return
+
+    if protection == "failing":
+        wfp.failure = False
+    _net(core, HOME)
+    _rounds(core, 1, state)
+
+    assert attempts == ["", ""]
+    assert wfp.present()
+    adds = [entry for entry in wfp.trace if entry[0] == "add"]
+    assert any(action == killguard.BLOCK and count == 0
+               for _, _, action, count in adds)
+    assert not any(action == killguard.PERMIT and count == 0
+                   for _, _, action, count in adds)
+    assert core.last_error == ""
+
+    assert core._stop_locked(release_guard=True)["ok"]
+    assert not wfp.present()
 
 
 def test_выключение_человеком_отменяет_повторы(monkeypatch):
@@ -2593,6 +3183,517 @@ def test_команда_start_включает_перебор(monkeypatch):
 
     assert seen == [("", {"wake": True, "failover": True, "auto": True}),
                     ("", {"only": "home", "failover": True, "auto": True})]
+
+
+def _start_only_env(monkeypatch, tmp_path, data=None):
+    core = _core(monkeypatch)
+    core.tunnel.uplink = None
+    monkeypatch.setattr(paths, "RUN", str(tmp_path))
+    monkeypatch.setattr(paths, "SINGBOX", __file__)
+    monkeypatch.setattr(paths, "TUNNELS_JSON", str(tmp_path / "tunnels.json"))
+    monkeypatch.setattr(paths, "CONF_TUNNELS", str(tmp_path / "tunnels"))
+    wg = ("[Interface]\nPrivateKey = x\nAddress = 10.0.0.2/32\n\n"
+          "[Peer]\nPublicKey = y\nEndpoint = 203.0.113.9:51820\n"
+          "AllowedIPs = 0.0.0.0/0\n")
+    bypass = tmp_path / "bypass.exe"
+    bypass.touch()
+    if data is None:
+        data = {"kill_switch": True, "tunnels": [
+            {"id": "work", "name": "Работа", "mode": "list", "enabled": False,
+             "active": "corp", "include": ["corp.example"], "exclude": []},
+            {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+             "active": "nl", "exclude_apps": [str(bypass)]}]}
+    confs = {}
+    for t in data["tunnels"]:
+        t["active"] = "cfg"
+        os.makedirs(tunnels.conf_dir(t["id"]), exist_ok=True)
+        conf = tunnels.conf_path(t["id"], "cfg")
+        with open(conf, "w", encoding="utf-8") as fh:
+            fh.write(wg)
+        confs[t["id"]] = conf
+    tunnels.save(data)
+    return core, confs, bypass
+
+
+def test_start_only_list_preserves_kill_switch_policy(monkeypatch, wfp, tmp_path):
+    core, confs, bypass = _start_only_env(monkeypatch, tmp_path)
+
+    was, err = core._only("work")
+
+    assert err == ""
+    saved = tunnels.load()
+    killguard.apply(saved, 42)
+    assert wfp.layer
+    assert any(action == killguard.BLOCK and not conditions
+               for _, action, conditions in wfp.rules)
+    permitted = {conditions[0].filename
+                 for _, action, conditions in wfp.rules
+                 if action == killguard.PERMIT and conditions
+                 and getattr(conditions[0], "filename", "")}
+    assert os.path.abspath(str(bypass)) not in permitted
+
+    out = tmp_path / "config.json"
+    built = buildconfig.build(saved, confs, str(out), log=lambda _line: None)
+    config = json.loads(out.read_text(encoding="utf-8"))
+    selector = next(o for o in config["outbounds"]
+                    if o["tag"] == buildconfig.OUT_TAG)
+    work_via = buildconfig.via_tag("work")
+    home_via = buildconfig.via_tag("home")
+    assert [tid for tid, _ in built] == ["work"]
+    assert selector["default"] == buildconfig.BLOCK_TAG
+    assert work_via in selector["outbounds"]
+    assert config["route"]["final"] == buildconfig.OUT_TAG
+    assert {"rule_set": [buildconfig.rules_tag("work")],
+            "outbound": work_via} in config["route"]["rules"]
+    work_set = json.loads(open(buildconfig.rule_set_json(
+        buildconfig.rules_tag("work")), encoding="utf-8").read())
+    assert "corp.example" in json.dumps(work_set)
+    home_rules = [r for r in config["route"]["rules"]
+                  if r.get("outbound") == home_via]
+    assert home_rules == [{"rule_set": [buildconfig.rules_tag("home")],
+                           "outbound": home_via}]
+    home_set = json.loads(open(buildconfig.rule_set_json(
+        buildconfig.rules_tag("home")), encoding="utf-8").read())
+    assert home_set["rules"] == []
+    assert {"ip_cidr": buildconfig.LOCAL_NETS,
+            "outbound": buildconfig.DIRECT_TAG} in config["route"]["rules"]
+
+    live = tunnel.Tunnel.__new__(tunnel.Tunnel)
+    live.main_id = None
+    live.sides = []
+    assert live.away() == buildconfig.BLOCK_TAG
+
+    with open(paths.TUNNELS_JSON, "w", encoding="utf-8") as fh:
+        fh.write("{")
+    assert live.away() == buildconfig.BLOCK_TAG
+
+    with monkeypatch.context() as patch:
+        def unreadable():
+            raise OSError("tunnels.json недоступен")
+        patch.setattr(tunnels, "load", unreadable)
+        assert live.away() == buildconfig.BLOCK_TAG
+
+    tunnels.save({**saved, "kill_switch": False})
+    assert live.away() == buildconfig.DIRECT_TAG
+    tunnels.save(saved)
+
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == {
+        "work": True, "home": False}
+    assert saved["kill_switch_main"] == "home"
+
+    core._restore_flags(was)
+
+    restored = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in restored["tunnels"]} == {
+        "work": False, "home": True}
+    assert "kill_switch_main" not in restored
+
+
+def test_start_only_list_scope_not_sticky(monkeypatch, wfp, tmp_path):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+
+    was, err = core._only("work")
+    assert err == "" and was
+    core._stop_locked(release_guard=True)
+
+    assert "kill_switch_main" not in tunnels.load()
+    assert wfp.rules == []
+
+    was, err = core._only("work")
+    assert err == ""
+    core._set_enabled("work", False)
+
+    disabled = tunnels.load()
+    assert "kill_switch_main" not in disabled
+    assert not killguard.enabled(disabled)
+
+    for scope, home_on, kill in (("missing", False, True),
+                                 ("work", False, True),
+                                 ("home", True, True),
+                                 (7, False, True),
+                                 ("home", False, False)):
+        data = {"kill_switch": kill, "kill_switch_main": scope, "tunnels": [
+            {"id": "work", "name": "Работа", "mode": "list", "enabled": True},
+            {"id": "home", "name": "Личный", "mode": "all", "enabled": home_on}]}
+        assert "kill_switch_main" not in tunnels.validate(data)
+
+    never = {"kill_switch": True, "tunnels": [
+        {"id": "work", "name": "Работа", "mode": "list", "enabled": True,
+         "active": "cfg"},
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": False}]}
+    tunnels.save(never)
+    assert tunnels.guard_main(tunnels.load()) is None
+    _, err = core._only("work")
+    assert err == ""
+    assert "kill_switch_main" not in tunnels.load()
+
+    another = {"kill_switch": True, "kill_switch_main": "home", "tunnels": [
+        {"id": "work", "name": "Работа", "mode": "list", "enabled": True,
+         "active": "cfg"},
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": False},
+        {"id": "other", "name": "Новый", "mode": "all", "enabled": True}]}
+    picked = tunnels.validate(another)
+    assert "kill_switch_main" not in picked
+    assert tunnels.guard_main(picked) is None
+    assert tunnels.main_on(picked)["id"] == "other"
+
+    picked_confs = {}
+    for t in picked["tunnels"]:
+        os.makedirs(tunnels.conf_dir(t["id"]), exist_ok=True)
+        conf = tunnels.conf_path(t["id"], "cfg")
+        with open(conf, "w", encoding="utf-8") as fh:
+            fh.write("[Interface]\nPrivateKey = x\nAddress = 10.0.0.2/32\n\n"
+                     "[Peer]\nPublicKey = y\nEndpoint = 203.0.113.9:51820\n"
+                     "AllowedIPs = 0.0.0.0/0\n")
+        picked_confs[t["id"]] = conf
+    out = tmp_path / "another.json"
+    buildconfig.build(picked, picked_confs, str(out), log=lambda _line: None)
+    config = json.loads(out.read_text(encoding="utf-8"))
+    selector = next(o for o in config["outbounds"]
+                    if o["tag"] == buildconfig.OUT_TAG)
+    assert selector["default"] == buildconfig.via_tag("other")
+    assert selector["default"] != buildconfig.BLOCK_TAG
+
+
+@pytest.mark.parametrize("where", ["preflight", "start"])
+def test_start_only_route_retry(monkeypatch, wfp, tmp_path, where):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: (None, ""))
+    real_start = core.tunnel.start
+    if where == "preflight":
+        monkeypatch.setattr(service.winnet, "route_status",
+                            lambda: (service.winnet.ROUTE_NONE, None, ""))
+    else:
+        monkeypatch.setattr(service.winnet, "route_status",
+                            lambda: (service.winnet.ROUTE_OK, *OFFICE))
+
+        def start(_profile):
+            core.tunnel.start_route = service.winnet.ROUTE_NONE
+            return tunnel.NO_ROUTE
+        monkeypatch.setattr(core.tunnel, "start", start)
+    before = {t["id"]: t["enabled"] for t in tunnels.load()["tunnels"]}
+    assert "kill_switch_main" not in tunnels.load()
+    killguard.apply(tunnels.load(), 42)
+    guarded = list(wfp.rules)
+    guarded_layer = wfp.layer
+
+    reply = core._do_start(only="work", failover=True)
+
+    assert reply["ok"] is False and reply.get("retrying") is True
+    assert core._retry_left == service.RECONNECT_TRIES
+    assert core._retry_only == "work"
+    assert core.tunnel.starts == 0
+    assert wfp.rules == guarded and wfp.layer == guarded_layer
+    pending = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in pending["tunnels"]} == before
+    assert "kill_switch_main" not in pending
+    assert tunnels.find(pending, "work")["active"] == "cfg"
+
+    if where == "start":
+        monkeypatch.setattr(core.tunnel, "start", real_start)
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_OK, *HOME))
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    core._watch_once(None, 0, 0.0)
+
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == {
+        "work": True, "home": False}
+    assert core.tunnel.starts == 1
+    assert core.tunnel.uplink == HOME
+    assert tunnels.find(saved, "work")["active"] == "cfg"
+    assert saved["kill_switch_main"] == "home"
+    assert core._retry_only == ""
+    killguard.apply(saved, 42)
+    assert any(action == killguard.BLOCK and not conditions
+               for _, action, conditions in wfp.rules)
+
+
+def test_start_only_route_retry_cancelled(monkeypatch, wfp, tmp_path):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: (None, ""))
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_NONE, None, ""))
+    before = {t["id"]: t["enabled"] for t in tunnels.load()["tunnels"]}
+    active = tunnels.find(tunnels.load(), "work")["active"]
+
+    reply = core._do_start(only="work", failover=True)
+    assert reply["ok"] is False and reply.get("retrying") is True
+    assert core._retry_left == service.RECONNECT_TRIES
+    assert core._retry_only == "work"
+
+    assert core._do_stop() == {"ok": True}
+    assert core._retry_left == 0 and core._retry_only == ""
+    stopped = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in stopped["tunnels"]} == before
+    assert tunnels.find(stopped, "work")["active"] == active
+    assert "kill_switch_main" not in stopped
+
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_OK, *HOME))
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    _rounds(core, service.RECONNECT_TRIES * 3)
+
+    assert core.tunnel.starts == 0
+    assert core.tunnel.uplink is None
+    assert core._retry_left == 0 and core._retry_only == ""
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == before
+    assert tunnels.find(saved, "work")["active"] == active
+    assert "kill_switch_main" not in saved
+
+
+@pytest.mark.parametrize("where", ["preflight", "start"])
+def test_start_only_route_retry_restores_flags_on_exhaustion(
+        monkeypatch, wfp, tmp_path, where):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: (None, ""))
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_NONE, None, ""))
+    if where == "start":
+        monkeypatch.setattr(service.winnet, "route_status",
+                            lambda: (service.winnet.ROUTE_OK, *OFFICE))
+
+        def start(_profile):
+            core.tunnel.start_route = service.winnet.ROUTE_NONE
+            return tunnel.NO_ROUTE
+        monkeypatch.setattr(core.tunnel, "start", start)
+    before = {t["id"]: t["enabled"] for t in tunnels.load()["tunnels"]}
+    active = tunnels.find(tunnels.load(), "work")["active"]
+    killguard.apply(tunnels.load(), 42)
+    guarded, guarded_layer = list(wfp.rules), wfp.layer
+    failovers = []
+    monkeypatch.setattr(core, "_failover_main",
+                        lambda *a, **k: failovers.append(True) or 0.0)
+
+    reply = core._do_start(only="work", failover=True)
+    assert reply["ok"] is False and reply.get("retrying") is True
+    assert core._retry_left == service.RECONNECT_TRIES
+    assert core._retry_only == "work"
+
+    _rounds(core, service.RECONNECT_TRIES + 1)
+
+    assert core._retry_left == 0 and core._retry_only == ""
+    assert core.tunnel.starts == 0
+    assert failovers == []
+    exhausted = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in exhausted["tunnels"]} == before
+    assert tunnels.find(exhausted, "work")["active"] == active
+    assert "kill_switch_main" not in exhausted
+    assert wfp.rules == guarded and wfp.layer == guarded_layer
+
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_OK, *HOME))
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    _rounds(core, service.RECONNECT_TRIES * 3)
+
+    assert core.tunnel.starts == 0
+    assert core.tunnel.uplink is None
+    assert core._retry_left == 0 and core._retry_only == ""
+    assert failovers == []
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == before
+    assert tunnels.find(saved, "work")["active"] == active
+    assert "kill_switch_main" not in saved
+    assert wfp.rules == guarded and wfp.layer == guarded_layer
+
+
+@pytest.mark.parametrize("bad", ["unknown", "missing-conf"])
+def test_start_only_invalid_selection_never_queues_route_retry(
+        monkeypatch, wfp, tmp_path, bad):
+    core, confs, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: (None, ""))
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_NONE, None, ""))
+    if bad == "unknown":
+        tid = "nope"
+    else:
+        tid = "work"
+        os.remove(confs["work"])
+    with open(paths.TUNNELS_JSON, "rb") as fh:
+        before = fh.read()
+    killguard.apply(tunnels.load(), 42)
+    guarded, guarded_layer = list(wfp.rules), wfp.layer
+
+    reply = core._do_start(only=tid, failover=True)
+
+    assert reply["ok"] is False and "retrying" not in reply
+    assert core._retry_left == 0 and core._retry_only == ""
+    with open(paths.TUNNELS_JSON, "rb") as fh:
+        assert fh.read() == before
+    assert wfp.rules == guarded and wfp.layer == guarded_layer
+
+    _net(core, HOME)
+    monkeypatch.setattr(service.winnet, "default_route", lambda: HOME)
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_OK, *HOME))
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda _idx: ["192.168.0.10"])
+    _rounds(core, service.RECONNECT_TRIES * 3)
+
+    assert core.tunnel.starts == 0
+    assert core.tunnel.uplink is None
+    assert core._retry_left == 0 and core._retry_only == ""
+    with open(paths.TUNNELS_JSON, "rb") as fh:
+        assert fh.read() == before
+    assert wfp.rules == guarded and wfp.layer == guarded_layer
+
+
+def test_start_only_wmi_failure_is_not_a_missing_route(monkeypatch, wfp, tmp_path):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_FAILED, None, ""))
+    before = {t["id"]: t["enabled"] for t in tunnels.load()["tunnels"]}
+
+    reply = core._do_start(only="work", failover=True)
+
+    assert reply == {"ok": False, "error": tunnel.ROUTE_UNKNOWN}
+    assert core._retry_left == 0 and core._retry_only == ""
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == before
+    assert "kill_switch_main" not in saved
+
+
+def test_start_only_list_with_kill_switch_disabled(monkeypatch, wfp, tmp_path):
+    data = {"kill_switch": False, "tunnels": [
+        {"id": "work", "name": "Работа", "mode": "list", "enabled": False,
+         "include": ["corp.example"], "exclude": []},
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "exclude_apps": []}]}
+    core, confs, _ = _start_only_env(monkeypatch, tmp_path, data)
+
+    raw = json.loads(open(paths.TUNNELS_JSON, encoding="utf-8").read())
+    raw["kill_switch_main"] = "home"
+    with open(paths.TUNNELS_JSON, "w", encoding="utf-8") as fh:
+        json.dump(raw, fh)
+    assert "kill_switch_main" not in tunnels.load()
+
+    was, err = core._only("work")
+
+    assert err == ""
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == {
+        "work": True, "home": False}
+    assert "kill_switch_main" not in saved
+    assert tunnels.guard_main(saved) is None
+    assert not killguard.enabled(saved)
+
+    killguard.apply(saved, 42)
+    assert wfp.rules == []
+    assert not wfp.layer
+
+    out = tmp_path / "off.json"
+    built = buildconfig.build(saved, confs, str(out), log=lambda _line: None)
+    config = json.loads(out.read_text(encoding="utf-8"))
+    selector = next(o for o in config["outbounds"]
+                    if o["tag"] == buildconfig.OUT_TAG)
+    work_via = buildconfig.via_tag("work")
+    home_via = buildconfig.via_tag("home")
+    assert [tid for tid, _ in built] == ["work"]
+    assert selector["default"] == buildconfig.DIRECT_TAG
+    assert selector["default"] != buildconfig.BLOCK_TAG
+    assert config["route"]["final"] == buildconfig.OUT_TAG
+    assert {"rule_set": [buildconfig.rules_tag("work")],
+            "outbound": work_via} in config["route"]["rules"]
+    work_set = json.loads(open(buildconfig.rule_set_json(
+        buildconfig.rules_tag("work")), encoding="utf-8").read())
+    assert "corp.example" in json.dumps(work_set)
+    home_rules = [r for r in config["route"]["rules"]
+                  if r.get("outbound") == home_via]
+    assert home_rules == [{"rule_set": [buildconfig.rules_tag("home")],
+                           "outbound": home_via}]
+    home_set = json.loads(open(buildconfig.rule_set_json(
+        buildconfig.rules_tag("home")), encoding="utf-8").read())
+    assert home_set["rules"] == []
+    assert {"ip_cidr": buildconfig.LOCAL_NETS,
+            "outbound": buildconfig.DIRECT_TAG} in config["route"]["rules"]
+
+    live = tunnel.Tunnel.__new__(tunnel.Tunnel)
+    live.main_id = None
+    live.sides = []
+    assert live.away() == buildconfig.DIRECT_TAG
+
+    core._restore_flags(was)
+    restored = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in restored["tunnels"]} == {
+        "work": False, "home": True}
+    assert "kill_switch_main" not in restored
+
+
+def test_start_only_stop_release_failure_keeps_scope(monkeypatch, wfp, tmp_path):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_flush_paths", lambda: None)
+    monkeypatch.setattr(core, "_probe_now", lambda: None)
+
+    was, err = core._only("work")
+    assert err == ""
+
+    def boom():
+        raise OSError("WFP недоступен")
+
+    monkeypatch.setattr(killguard, "release", boom)
+    result = core._stop_locked(release_guard=True)
+
+    assert result["ok"] is False
+    after = tunnels.load()
+    assert tunnels.guard_main(after)["id"] == "home"
+    assert killguard.enabled(after)
+
+
+def test_start_only_switch_keeps_established_guard(monkeypatch, wfp, tmp_path):
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "work", "name": "Работа", "mode": "list", "enabled": False,
+         "include": ["corp.example"], "exclude": []},
+        {"id": "work2", "name": "Второй", "mode": "list", "enabled": False,
+         "include": ["corp2.example"], "exclude": []},
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "exclude_apps": []}]}
+    core, _, _ = _start_only_env(monkeypatch, tmp_path, data)
+
+    was, err = core._only("work")
+    assert err == ""
+    was2, err = core._only("work2")
+    assert err == ""
+
+    saved = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in saved["tunnels"]} == {
+        "work": False, "work2": True, "home": False}
+
+    killguard.apply(saved, 42)
+    assert any(action == killguard.BLOCK and not conditions
+               for _, action, conditions in wfp.rules)
+    assert tunnels.guard_main(saved)["id"] == "home"
+    assert saved["kill_switch_main"] == "home"
+
+    core._restore_flags(was2)
+    back = tunnels.load()
+    assert {t["id"]: t["enabled"] for t in back["tunnels"]} == {
+        "work": True, "work2": False, "home": False}
+    assert back["kill_switch_main"] == "home"
+
+    core._restore_flags(was)
+    assert "kill_switch_main" not in tunnels.load()
 
 
 def test_фоновые_пути_не_включают_перебор_сами():
