@@ -145,10 +145,10 @@ class Engine:
             self.call("FwpmTransactionAbort0", self.handle)
             raise
 
-    def clear(self):
+    def _ours(self):
         enum = ct.c_void_p()
         self.call("FwpmFilterCreateEnumHandle0", self.handle, None, ct.byref(enum))
-        keys = []
+        rules = []
         try:
             while True:
                 entries = ct.POINTER(ct.POINTER(Filter))()
@@ -159,14 +159,24 @@ class Engine:
                     for i in range(count.value):
                         rule = entries[i].contents
                         if bytes(rule.sublayer) == bytes(SUBLAYER):
-                            keys.append(GUID.from_buffer_copy(bytes(rule.key)))
+                            rules.append((GUID.from_buffer_copy(bytes(rule.key)),
+                                          bytes(rule.layer), rule.action.type,
+                                          rule.count))
                 finally:
                     self.api.FwpmFreeMemory0(ct.byref(entries))
                 if count.value < 256:
                     break
         finally:
             self.call("FwpmFilterDestroyEnumHandle0", self.handle, enum)
-        for key in keys:
+        return rules
+
+    def present(self):
+        blocks = {(layer, action) for _, layer, action, count in self._ours()
+                  if action == BLOCK and count == 0}
+        return {(bytes(GUID.parse(layer)), BLOCK) for layer in LAYERS} <= blocks
+
+    def clear(self):
+        for key, *_ in self._ours():
             self.call("FwpmFilterDeleteByKey0", self.handle, ct.byref(key))
         self.call("FwpmSubLayerDeleteByKey0", self.handle, ct.byref(SUBLAYER),
                   allowed=(0x80320007,))
@@ -209,12 +219,22 @@ class Engine:
         self.call("FwpmFilterAdd0", self.handle, ct.byref(rule), None, ct.byref(filter_id))
 
 
+def enabled(data):
+    main = tunnels.main_on(data) or tunnels.guard_main(data)
+    return bool(data.get("kill_switch") and main)
+
+
+def present():
+    with LOCK, Engine() as engine:
+        return engine.present()
+
+
 def apply(data, tun_index=None):
-    main = tunnels.main_tunnel(data)
-    enabled = bool(data["kill_switch"] and main and main["enabled"])
+    main = tunnels.main_on(data)
+    on = enabled(data)
     with LOCK, Engine() as engine, engine.transaction():
         engine.clear()
-        if not enabled:
+        if not on:
             return
         engine.sublayer()
         luid = engine.luid(tun_index) if tun_index is not None else None
@@ -222,7 +242,7 @@ def apply(data, tun_index=None):
             if os.path.isfile(paths.SINGBOX):
                 with engine.app(os.path.abspath(paths.SINGBOX)) as app:
                     engine.add(layer, PERMIT, app)
-            for filename in main["exclude_apps"]:
+            for filename in (main["exclude_apps"] if main is not None else ()):
                 if os.path.isfile(filename):
                     with engine.app(os.path.abspath(filename)) as app:
                         engine.add(layer, PERMIT, app)

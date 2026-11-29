@@ -1389,7 +1389,9 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
     # выхода: открытые через мёртвый основной туннель иначе висят до своих таймаутов.
     outbounds.append({"type": "selector", "tag": OUT_TAG,
                       "outbounds": [via_tag(tid) for tid in links] + list(AWAY_TAGS),
-                      "default": via_tag(main[0]["id"]) if main else DIRECT_TAG,
+                      "default": via_tag(main[0]["id"]) if main else (
+                          BLOCK_TAG if tunnels.guard_main(data)
+                          else DIRECT_TAG),
                       "interrupt_exist_connections": True})
     dns_servers, dns_rules = dns_section(dns_tunnels, OUT_TAG)
 

@@ -229,8 +229,14 @@ def validate(data):
     if len(alls) > 1:
         raise ValueError(f"«весь остальной трафик» может забирать только один "
                          f"туннель, а не {', '.join(alls)}")
-    return {"version": VERSION, "log_level": level, "kill_switch": kill,
-            "tunnels": tunnels}
+    result = {"version": VERSION, "log_level": level, "kill_switch": kill,
+              "tunnels": tunnels}
+    scope = data.get("kill_switch_main")
+    if kill and isinstance(scope, str) and scope:
+        result["kill_switch_main"] = scope
+        if guard_main(result) is None:
+            result.pop("kill_switch_main")
+    return result
 
 
 def load():
@@ -277,6 +283,21 @@ def main_on(data):
     """Работающий основной — в режиме all и включённый, иначе None."""
     t = main_tunnel(data)
     return t if t is not None and t["enabled"] else None
+
+
+def guard_main(data):
+    scope = data.get("kill_switch_main") or ""
+    if not data.get("kill_switch") or not isinstance(scope, str):
+        return None
+    if main_on(data) is not None:
+        return None
+    t = find(data, scope)
+    if (t is None or t.get("mode") != "all" or t.get("enabled", True)
+            or not any(x.get("mode") == "list" and x.get("enabled", True)
+                       and list_confs(x["id"], x.get("proto", "wg"))
+                       for x in data["tunnels"])):
+        return None
+    return t
 
 
 def by_kind(items, kind):

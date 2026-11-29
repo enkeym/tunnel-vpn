@@ -73,6 +73,7 @@ UPLINK_SETTLE = 3
 # дёргают маршруты, а человек всё равно увидит ошибку и включит сам.
 RECONNECT_TRIES = 2
 RECONNECT_GAP = 10.0
+START_GUARD_TRIES = 3
 # Сколько apply ждёт идущую операцию: быстрый второй щелчок ⏻ туннеля уже
 # записан в tunnels.json, и отказ «уже идёт» оставил бы его неприменённым.
 # С запасом на start (до 30 с).
@@ -375,6 +376,7 @@ class Core:
     # Сколько ещё попыток поднять туннель после неудачного переподключения.
     # Команда человека (start/stop) их отменяет: он уже решил сам.
     _retry_left = 0
+    _retry_only = ""
     _main_tried = frozenset()
     # Номер последней команды человека и тот, что сторож видел в начале круга:
     # круг ждёт проверок по нескольку секунд, и решение, принятое до «Выключить»,
@@ -442,10 +444,46 @@ class Core:
 
     # -------------------------------------------------------------- жизнь
 
+    def _autostart_guarded(self):
+        if not self.autostart_enabled():
+            return False
+        try:
+            data = tunnels.load()
+        except ValueError:
+            return False
+        return (killguard.enabled(data)
+                and any(t["enabled"]
+                        and tunnels.list_confs(t["id"], t.get("proto", "wg"))
+                        for t in data["tunnels"]))
+
+    def _ensure_start_guard(self):
+        try:
+            data = tunnels.load()
+        except (OSError, ValueError) as exc:
+            self.log(f"!! системная блокировка не установлена: {exc}")
+            return "Не удалось установить системную блокировку трафика"
+        for _ in range(START_GUARD_TRIES):
+            try:
+                if killguard.present():
+                    return ""
+                killguard.apply(data)
+                return ""
+            except OSError as exc:
+                self.log(f"!! системная блокировка не установлена: {exc}")
+        return "Не удалось установить системную блокировку трафика"
+
     def start(self):
         paths.ensure_dirs()
         self.log(f"=== служба запущена, версия {paths.version()} ===")
-        self._release_guard()
+        keep_guard = self._autostart_guarded()
+        if keep_guard:
+            guard_err = self._ensure_start_guard()
+            if guard_err:
+                self.last_error = guard_err
+            else:
+                self.log("→ защита действует до восстановления VPN")
+        else:
+            self._release_guard(tries=START_GUARD_TRIES, remember=True)
         # Запасного пути через PowerShell нет: каждый отказ WMI и COM — в журнал.
         winnet.on_error = lambda msg: self.log(f"!! {msg}")
         self._migrate()
@@ -460,7 +498,7 @@ class Core:
             # когда шлюз появился, — то есть ждёт сеть.
             threading.Thread(target=self._do_start,
                              kwargs={"retries": RECONNECT_TRIES, "wake": True,
-                                     "auto": True},
+                                     "auto": True, "keep_guard": keep_guard},
                              daemon=True).start()
 
     def shutdown(self):
@@ -1193,7 +1231,7 @@ class Core:
         return cls._singbox_cached
 
     def _do_start(self, profile="", reconnect=False, retries=0, wake=False, only="",
-                  failover=False, auto=False):
+                  failover=False, auto=False, keep_guard=False):
         """Поднимает туннель (_start_locked). Переподключение сторожа берёт
         замок без ожидания: занято — значит, человек или правка уже делают своё.
         Команда человека и автозапуск — через _command."""
@@ -1202,12 +1240,13 @@ class Core:
                 ("start", profile, wake, only),
                 lambda: self._start_locked(profile, retries=retries, wake=wake,
                                            only=only, failover=failover,
-                                           auto=auto))
+                                           auto=auto, keep_guard=keep_guard))
         if not self.lock.acquire(blocking=False):
             return {"ok": False, "error": f"уже идёт: {self.busy or 'операция'}"}
         try:
             return self._start_locked(profile, reconnect=True, retries=retries,
-                                      only=only, failover=False)
+                                      only=only, failover=False,
+                                      keep_guard=keep_guard)
         finally:
             self.lock.release()
 
@@ -1278,6 +1317,7 @@ class Core:
                 return {"ok": False, "error": "человек уже решил сам"}
             if not reconnect:
                 self._retry_left = 0
+                self._retry_only = ""
             if not self._any_conf():
                 # Свежая установка: трей на первом запуске (_bring_up) и автоподключение
                 # жмут «Включить» сами. Включать нечего — это не сбой: с last_error окно
@@ -1287,7 +1327,8 @@ class Core:
                 self.log("→ конфигов нет — включать нечего")
                 return {"ok": False, "error": NO_CONFS}
             self.busy = "переподключаю" if reconnect else "включаю"
-            was_up = keep_guard or (reconnect and self.tunnel.uplink is not None)
+            was_up = keep_guard or (reconnect and (
+                self.tunnel.uplink is not None or self._guard_on()))
             if reconnect:
                 self._flush_paths()
                 self.tunnel.stop()
@@ -1295,7 +1336,35 @@ class Core:
             was = None
             picked, auto_was = "", None
             if only:
-                was, err = self._only(only)
+                target, err = None, ""
+                if not reconnect:
+                    try:
+                        _data, target = self._load_target(only)
+                        err = ("" if tunnels.active_conf(target)
+                               else f"у «{target['name']}» нет конфига")
+                    except ValueError as exc:
+                        err = str(exc)
+                if err:
+                    self.last_error = err
+                    self.log(f"!! {err}")
+                    return {"ok": False, "error": err}
+                route = (self._physical_route()
+                         if self.tunnel.uplink is None else "")
+                where = target["name"] if target is not None else only
+                if route == winnet.ROUTE_FAILED:
+                    self.last_error = tunnel.ROUTE_UNKNOWN
+                    self.log(f"→ только «{where}»: {tunnel.ROUTE_UNKNOWN}")
+                    return {"ok": False, "error": tunnel.ROUTE_UNKNOWN}
+                if route == winnet.ROUTE_NONE:
+                    if self._retry_only != only:
+                        self._retry_left = retries or RECONNECT_TRIES
+                    self._retry_only = only
+                    self.last_error = tunnel.NO_ROUTE
+                    self.log(f"→ только «{where}»: {tunnel.NO_ROUTE} — жду сеть")
+                    return {"ok": False, "error": tunnel.NO_ROUTE,
+                            "retrying": True}
+                if not err:
+                    was, err = self._only(only)
             else:
                 err = self._wake_all() if wake else ""
             if (auto and not err and not profile and not reconnect
@@ -1311,7 +1380,23 @@ class Core:
                     return {"ok": False, "error": auto_err}
                 if picked:
                     self.log(f"→ автоподбор профиля: «{picked}» отвечает")
-            err = err or self.tunnel.start(profile)
+            start_route = ""
+            if not err:
+                err = self.tunnel.start(profile)
+                start_route = getattr(self.tunnel, "start_route", "")
+            if err and only and was is not None and start_route:
+                self._restore_flags(was)
+                if start_route == winnet.ROUTE_NONE:
+                    if self._retry_only != only:
+                        self._retry_left = retries or RECONNECT_TRIES
+                    self._retry_only = only
+                    self.last_error = tunnel.NO_ROUTE
+                    self.log(f"!! {tunnel.NO_ROUTE} — жду сеть")
+                    return {"ok": False, "error": tunnel.NO_ROUTE,
+                            "retrying": True}
+                self.last_error = tunnel.ROUTE_UNKNOWN
+                self.log(f"!! {tunnel.ROUTE_UNKNOWN}")
+                return {"ok": False, "error": tunnel.ROUTE_UNKNOWN}
             if not err and failover and self.tunnel.main is not None:
                 main = self.tunnel.main
                 keep, names = self._spares(main.tid)
@@ -1394,6 +1479,10 @@ class Core:
         except ValueError:
             return True
 
+    @staticmethod
+    def _physical_route():
+        return winnet.route_status()[0]
+
     def _only(self, tunnel):
         """Включён только tunnel, остальные выключены — одной записью: общая
         кнопка дальше включает этот набор. (прежние флаги {id: enabled}, '') или
@@ -1407,9 +1496,14 @@ class Core:
                 return None, f"у «{t['name']}» нет конфига"
         except ValueError as exc:
             return None, str(exc)
-        was = {x["id"]: x["enabled"] for x in data["tunnels"]}
+        was = {"flags": {x["id"]: x["enabled"] for x in data["tunnels"]},
+               "kill_switch_main": data.get("kill_switch_main")}
+        main = tunnels.main_on(data) or tunnels.guard_main(data)
         for x in data["tunnels"]:
             x["enabled"] = x is t
+        data.pop("kill_switch_main", None)
+        if t["mode"] == "list" and data.get("kill_switch") and main is not None:
+            data["kill_switch_main"] = main["id"]
         r = self._save_tunnels(data, f"включаю только {t['id']}")
         if not r["ok"]:
             return None, f"флаги туннелей не записать: {r['error']}"
@@ -1423,8 +1517,11 @@ class Core:
             self.log(f"!! флаги туннелей не вернуть: {exc}")
             return
         for x in data["tunnels"]:
-            if x["id"] in was:
-                x["enabled"] = was[x["id"]]
+            if x["id"] in was["flags"]:
+                x["enabled"] = was["flags"][x["id"]]
+        data.pop("kill_switch_main", None)
+        if was.get("kill_switch_main"):
+            data["kill_switch_main"] = was["kill_switch_main"]
         r = self._save_tunnels(data, "VPN не поднялся — флаги туннелей как были")
         if not r["ok"]:
             self.log(f"!! флаги туннелей не вернуть: {r['error']}")
@@ -1569,6 +1666,7 @@ class Core:
         """Снимает туннель; замок уже взят."""
         try:
             self._retry_left = 0
+            self._retry_only = ""
             self.pending_apply = False
             self.busy = "выключаю"
             self._flush_paths()
@@ -1578,19 +1676,49 @@ class Core:
                 guard_err = self._release_guard()
                 if guard_err:
                     return {"ok": False, "error": guard_err}
+                self._forget_scope()
             self.last_error = ""
             return {"ok": True}
         finally:
             self._probe_now()
             self.busy = ""
 
-    def _release_guard(self):
+    def _guard_on(self):
         try:
-            killguard.release()
-        except OSError as exc:
-            self.log(f"!! системный kill-switch не снят: {exc}")
-            return "Не удалось снять системную блокировку трафика"
+            return killguard.enabled(tunnels.load())
+        except (OSError, ValueError):
+            return False
+
+    def _uplink_ready(self, iface):
+        if self._guard_on():
+            return iface is not None and bool(winnet.iface_addrs(iface))
+        return winnet.passes_traffic(iface)
+
+    def _release_guard(self, tries=1, remember=False):
+        for attempt in range(tries):
+            try:
+                killguard.release()
+                return ""
+            except OSError as exc:
+                if attempt + 1 < tries:
+                    continue
+                self.log(f"!! системный kill-switch не снят: {exc}")
+                if remember:
+                    self.last_error = "Не удалось снять системную блокировку трафика"
+                return "Не удалось снять системную блокировку трафика"
         return ""
+
+    def _forget_scope(self):
+        try:
+            data = tunnels.load()
+            if "kill_switch_main" not in data:
+                return
+            data.pop("kill_switch_main", None)
+            r = self._save_tunnels(data, "защита снята — набор туннелей как есть")
+            if not r["ok"]:
+                self.log(f"!! защиту не забыть: {r['error']}")
+        except (OSError, ValueError) as exc:
+            self.log(f"!! защиту не забыть: {exc}")
 
     # ------------------------------------------------------------ сторож
 
@@ -1660,18 +1788,48 @@ class Core:
         if self._retry_left:
             if had:                       # туннель уже подняли — повторы не нужны
                 self._retry_left = 0
-            elif cur[1] and time.monotonic() >= retry_at:
+                self._retry_only = ""
+            elif time.monotonic() >= retry_at:
                 iface, gateway = winnet.default_route()
-                if not gateway or not winnet.passes_traffic(iface):
+                ready = bool(gateway) and self._uplink_ready(iface)
+                if not ready and not self._retry_only:
                     return None, 0, retry_at
-                # Не ниже нуля: «Выключить» между проверкой и уменьшением обнуляет
-                # счётчик, и -1 взводил бы повторы без конца.
-                self._retry_left = max(self._retry_left - 1, 0)
-                self.log(f"→ ещё раз поднимаю туннель: повтор "
-                         f"{RECONNECT_TRIES - self._retry_left} из {RECONNECT_TRIES}")
-                retry_at = self._reconnect(retries=0)
-                if not self._retry_left and self.tunnel.uplink is None:
-                    retry_at = self._failover_main() or retry_at
+                if not self.lock.acquire(blocking=False):
+                    return None, 0, retry_at
+                try:
+                    if (self._round_human != self._human
+                            or self.tunnel.cancel.is_set()
+                            or self.prober.stop_event.is_set()):
+                        return None, 0, retry_at
+                    # Не ниже нуля: «Выключить» между проверкой и уменьшением обнуляет
+                    # счётчик, и -1 взводил бы повторы без конца.
+                    self._retry_left = max(self._retry_left - 1, 0)
+                    if not ready:
+                        if not self._retry_left:
+                            self._retry_only = ""
+                            self.last_error = tunnel.NO_ROUTE
+                        return None, 0, time.monotonic() + RECONNECT_GAP
+                    self.log(f"→ ещё раз поднимаю туннель: повтор "
+                             f"{RECONNECT_TRIES - self._retry_left} из {RECONNECT_TRIES}")
+                    retry_at = self._reconnect(
+                        retries=0, only=self._retry_only, locked=True)
+                    if self.tunnel.uplink is not None:
+                        self._retry_only = ""
+                    if not self._retry_left and self.tunnel.uplink is None:
+                        if self._retry_only:
+                            self._retry_only = ""
+                        else:
+                            retry_at = self._failover_main(locked=True) or retry_at
+                            if (not self._retry_left
+                                    and self.tunnel.uplink is None
+                                    and self._round_human == self._human
+                                    and not self.tunnel.cancel.is_set()
+                                    and not self.prober.stop_event.is_set()
+                                    and self._guard_on()):
+                                self._retry_left = 1
+                                retry_at = time.monotonic() + RECONNECT_GAP
+                finally:
+                    self.lock.release()
             return None, 0, retry_at
 
         if not had:
@@ -1731,7 +1889,7 @@ class Core:
         # «unreachable net») и уронил VPN, который работал через Wi-Fi. На новую
         # сеть — только когда через неё открывается соединение наружу; пока нет,
         # проверяем каждый круг, прежний аплинк не трогаем.
-        if not winnet.passes_traffic(cur[0]):
+        if not self._uplink_ready(cur[0]):
             if streak == UPLINK_SETTLE:
                 self.log(f"→ сеть: интерфейс {cur[0]}, шлюз {cur[1]} не пропускает "
                          f"трафик — остаюсь на прежней, пока не пропустит")
@@ -1761,7 +1919,7 @@ class Core:
         return [t for t in data["tunnels"] if t["mode"] == "all"
                 and tunnels.list_confs(t["id"], t.get("proto", "wg"))]
 
-    def _failover_main(self, verify=False):
+    def _failover_main(self, verify=False, locked=False):
         try:
             data = tunnels.load()
         except ValueError:
@@ -1769,51 +1927,69 @@ class Core:
         cur = tunnels.main_tunnel(data)
         if cur is None:
             return None
-        tried = self._main_tried | {cur["id"]}
-        self._main_tried = tried
-        nxt = None
-        for candidate in self._mains(data):
-            if candidate["id"] in tried:
-                continue
-            if verify:
-                if (self._round_human != self._human or self.tunnel.cancel.is_set()
-                        or self.prober.stop_event.is_set()):
-                    return None
-                name = self._in_use(data).get(candidate["id"])
-                if not name:
-                    continue
-                stamp = self._conf_stamp(candidate["id"], name, candidate.get("proto", "wg"))
-                result = self._finish_test(candidate, name, alone=True)
-                if (self._round_human != self._human or self.tunnel.cancel.is_set()
-                        or self.prober.stop_event.is_set()
-                        or data != tunnels.load()
-                        or stamp != self._conf_stamp(
-                            candidate["id"], name, candidate.get("proto", "wg"))):
-                    return None
-                if result["result"] != "up":
-                    tried = tried | {candidate["id"]}
-                    self._main_tried = tried
-                    continue
-            nxt = candidate
-            break
-        if nxt is None:
-            return None
-        if verify and self._spare_works(cur["id"]):
-            self._kicked = tuple(tid for tid in self._kicked if tid != cur["id"])
-            self._main_tried = frozenset()
-            self.last_error = ""
-            self.log(f"→ «{cur['name']}» снова везёт — другой основной не включаю")
-            return time.monotonic() + RECONNECT_GAP
-        self.log(f"!! «{cur['name']}» не работает после повторов — основным ставлю "
-                 f"«{nxt['name']}»")
-        if verify:
-            retry_at = self._reconnect(only=nxt["id"])
-        else:
-            err = self._only(nxt["id"])[1]
-            if err:
-                self.log(f"!! основной не переключить: {err}")
+        owned = False
+        if not verify and not locked:
+            if not self.lock.acquire(blocking=False):
                 return None
-            retry_at = self._reconnect()
+            owned = True
+        if not verify and (self._round_human != self._human
+                or self.tunnel.cancel.is_set()
+                or self.prober.stop_event.is_set()):
+            if owned:
+                self.lock.release()
+            return None
+        try:
+            tried = self._main_tried | {cur["id"]}
+            self._main_tried = tried
+            nxt = None
+            for candidate in self._mains(data):
+                if candidate["id"] in tried:
+                    continue
+                if verify:
+                    if (self._round_human != self._human or self.tunnel.cancel.is_set()
+                            or self.prober.stop_event.is_set()):
+                        return None
+                    name = self._in_use(data).get(candidate["id"])
+                    if not name:
+                        continue
+                    stamp = self._conf_stamp(candidate["id"], name,
+                                             candidate.get("proto", "wg"))
+                    result = self._finish_test(candidate, name, alone=True)
+                    if (self._round_human != self._human or self.tunnel.cancel.is_set()
+                            or self.prober.stop_event.is_set()
+                            or data != tunnels.load()
+                            or stamp != self._conf_stamp(
+                                candidate["id"], name, candidate.get("proto", "wg"))):
+                        return None
+                    if result["result"] != "up":
+                        tried = tried | {candidate["id"]}
+                        self._main_tried = tried
+                        continue
+                nxt = candidate
+                break
+            if nxt is None:
+                return None
+            if verify and self._spare_works(cur["id"]):
+                self._kicked = tuple(tid for tid in self._kicked if tid != cur["id"])
+                self._main_tried = frozenset()
+                self.last_error = ""
+                self.log(f"→ «{cur['name']}» снова везёт — другой основной не включаю")
+                return time.monotonic() + RECONNECT_GAP
+            if verify:
+                self.log(f"!! «{cur['name']}» не работает после повторов — "
+                         f"основным ставлю «{nxt['name']}»")
+                retry_at = self._reconnect(only=nxt["id"])
+            else:
+                self.log(f"!! «{cur['name']}» не работает после повторов — "
+                         f"основным ставлю «{nxt['name']}»")
+                err = self._only(nxt["id"])[1]
+                if err:
+                    self.log(f"!! основной не переключить: {err}")
+                    return None
+                retry_at = self._reconnect(locked=True)
+        finally:
+            if owned:
+                self.lock.release()
         if verify and not self._spare_works(nxt["id"]):
             self._main_tried = tried
         return retry_at
@@ -2080,6 +2256,19 @@ class Core:
             self._silent_at = now
             return False
         if now - self._silent_at < (SILENT_FAST if (dead or failing) else SILENT_GAP):
+            return False
+        gen = self.prober.route_gen()
+        ms = self.tunnel.delay(buildconfig.via_tag(main.tid))
+        if (self._round_human != self._human
+                or self.tunnel.cancel.is_set()
+                or self.prober.stop_event.is_set()
+                or self.prober.route_gen() != gen
+                or main is not self.tunnel.main
+                or self.tunnel.out_now() != out):
+            return False
+        if ms is not None:
+            self._silent_at = 0.0
+            self._dns_fast_said = self._dns_fast_said - {main.tid}
             return False
         why = f"отказов DNS подряд {fails}" if failing else "молчит DNS"
         self.log(f"!! через «{main.title}» нет выхода (проверка не видит адрес "
@@ -2650,10 +2839,14 @@ class Core:
         except Exception as exc:                           # noqa: BLE001
             self.log(f"!! статистика адресов: {exc}")
 
-    def _reconnect(self, retries=RECONNECT_TRIES, only=""):
+    def _reconnect(self, retries=RECONNECT_TRIES, only="", locked=False):
         """Туннель заново на текущей сети; не поднялся — взводит retries
         повторов. Возвращает, когда пробовать в следующий раз."""
-        if self._do_start(reconnect=True, retries=retries, only=only).get("ok"):
+        if locked:
+            result = self._start_locked(reconnect=True, retries=retries, only=only)
+        else:
+            result = self._do_start(reconnect=True, retries=retries, only=only)
+        if result.get("ok"):
             self.prober.remeasure()
         return time.monotonic() + RECONNECT_GAP
 

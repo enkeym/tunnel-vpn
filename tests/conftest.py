@@ -45,6 +45,9 @@ class FakeWFP:
         self.rules = []
         self.failure = False
         self.layer = False
+        self.clear_failures = 0
+        self.clears = 0
+        self.trace = []
 
     def __enter__(self):
         return self
@@ -62,10 +65,21 @@ class FakeWFP:
             raise
 
     def clear(self):
+        self.clears += 1
+        if self.clear_failures:
+            self.clear_failures -= 1
+            raise OSError("WFP недоступен")
+        self.trace.append(("clear", list(self.rules)))
         self.rules = []
         self.layer = False
 
+    def present(self):
+        blocks = {(layer, action) for layer, action, conditions in self.rules
+                  if action == killguard.BLOCK and not conditions}
+        return {(layer, killguard.BLOCK) for layer in killguard.LAYERS} <= blocks
+
     def sublayer(self):
+        self.trace.append(("sublayer",))
         self.layer = True
 
     @contextlib.contextmanager
@@ -80,6 +94,7 @@ class FakeWFP:
     def add(self, layer, action, *conditions):
         if self.failure:
             raise OSError("WFP недоступен")
+        self.trace.append(("add", layer, action, len(conditions)))
         self.rules.append((layer, action, conditions))
 
 
