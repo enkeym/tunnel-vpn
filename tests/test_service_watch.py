@@ -1306,6 +1306,57 @@ def test_автоподключение_без_сети_ждёт_шлюз_и_п�
     assert core.tunnel.uplink == HOME
 
 
+def test_старт_без_сети_не_держит_защиту_до_аплинка(monkeypatch, wfp, tmp_path):
+    core, _, _ = _start_only_env(monkeypatch, tmp_path)
+    core.prober.set(iface=None, gw="")
+    core.server = types.SimpleNamespace(serve_forever=lambda: None)
+    started = []
+
+    def thread(target, args=(), kwargs=None, daemon=None):
+        return types.SimpleNamespace(
+            start=lambda: started.append((target, kwargs or {})))
+
+    monkeypatch.setattr(service, "threading",
+                        types.SimpleNamespace(Thread=thread, Event=threading.Event))
+    monkeypatch.setattr(service.winnet, "on_error", None)
+    monkeypatch.setattr(service.winnet, "iface_addrs",
+                        lambda idx: ["192.168.0.10"] if idx else [])
+    monkeypatch.setattr(core, "_migrate", lambda: None)
+    monkeypatch.setattr(service.Core, "autostart_enabled", staticmethod(lambda: True))
+    attempts = []
+
+    def guarded_start(profile):
+        attempts.append(profile)
+        if service.winnet.route_status()[0] != service.winnet.ROUTE_OK:
+            return tunnel.NO_ROUTE
+        err = _Tunnel.start(core.tunnel, profile)
+        if not err:
+            killguard.apply(tunnels.load(), 42)
+        return err
+
+    monkeypatch.setattr(core.tunnel, "start", guarded_start)
+    killguard.apply(tunnels.load(), 42)
+    assert wfp.present()
+
+    core.start()
+
+    assert not wfp.present()
+    assert any("аплинк" in line for line in core.logged)
+    assert not any("защита действует" in line for line in core.logged)
+    target, kwargs = started[-1]
+    assert kwargs["keep_guard"] is True
+    target(**kwargs)
+    assert attempts == [""]
+    assert core._retry_left
+    assert not wfp.present()
+
+    _net(core, HOME)
+    _rounds(core, 1, (None, 0, 0.0))
+
+    assert attempts == ["", ""]
+    assert wfp.present()
+
+
 @pytest.mark.parametrize("failures", [1, 2, GUARD_TRIES])
 def test_startup_guard_cleanup_failure(monkeypatch, wfp, failures):
     core = _core(monkeypatch)
