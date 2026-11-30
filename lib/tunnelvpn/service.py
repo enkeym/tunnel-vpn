@@ -461,26 +461,32 @@ class Core:
             data = tunnels.load()
         except (OSError, ValueError) as exc:
             self.log(f"!! системная блокировка не установлена: {exc}")
-            return "Не удалось установить системную блокировку трафика"
+            return "Не удалось установить системную блокировку трафика", False
+        if winnet.route_status()[0] == winnet.ROUTE_NONE:
+            guard_err = self._release_guard()
+            if guard_err:
+                return guard_err, False
+            self.log("→ сети ещё нет — защиту не ставлю, жду аплинк")
+            return "", False
         for _ in range(START_GUARD_TRIES):
             try:
                 if killguard.present():
-                    return ""
+                    return "", True
                 killguard.apply(data)
-                return ""
+                return "", True
             except OSError as exc:
                 self.log(f"!! системная блокировка не установлена: {exc}")
-        return "Не удалось установить системную блокировку трафика"
+        return "Не удалось установить системную блокировку трафика", False
 
     def start(self):
         paths.ensure_dirs()
         self.log(f"=== служба запущена, версия {paths.version()} ===")
         keep_guard = self._autostart_guarded()
         if keep_guard:
-            guard_err = self._ensure_start_guard()
+            guard_err, guarded = self._ensure_start_guard()
             if guard_err:
                 self.last_error = guard_err
-            else:
+            elif guarded:
                 self.log("→ защита действует до восстановления VPN")
         else:
             self._release_guard(tries=START_GUARD_TRIES, remember=True)
