@@ -32,15 +32,25 @@ Exit codes change → update step 3, the README table and `lib/tunnelvpn/update.
 
 A `v*` tag makes CI publish the release, and every installed copy offers it as an update: the tag goes last.
 
+Required before the tag:
+
 1. Build locally in the background: `installer/dev/build-local.ps1` ([run.md](run.md)) — same code, built on
    `C:` with the fast local options; the portable exe comes from CI. `installer/build.ps1` for an exact
-   release-shaped build. `VERSION` still holds the old number.
-2. Install the local `installer\Output\TunnelVPN-*-setup.exe` by the steps above.
-3. Check every change of the release live on that build; something wrong → fix, back to step 1.
-4. All good → commit `VERSION` as «Релиз X.Y.Z: …» (the body is what «Что нового» shows), tag `vX.Y.Z` on it,
-   `git push origin main vX.Y.Z`.
-5. CI green → install the release build from GitHub the same way.
+   release-shaped build. `VERSION` still holds the old number. Check the artifact and its SHA256.
+2. Run the automated suite: `python.exe -m pytest tests -q -n auto` ([testing.md](testing.md)); red → fix, back to step 1.
 
-Tag pushed before the live check → `gh release edit vX.Y.Z --repo enkeym/tunnel-vpn --draft=true` at once (a draft is
-invisible to the update check), install its setup (`gh release download`, SHA256 against `SHA256SUMS.txt`), check,
-then `--draft=false --latest`. Something wrong → fix and ask: new number or the tag moved.
+Installation, live Windows checks and boot checks are optional. Run them only on the owner's explicit instruction,
+and never install automatically after the release: installing the CI build from GitHub needs its own authorization.
+When the owner does ask for a live check before the tag, install the local
+`installer\Output\TunnelVPN-*-setup.exe` by the steps above and check every change of the release on that build;
+something wrong → fix, back to step 1.
+
+3. Gates green → commit `VERSION` as «Релиз X.Y.Z: …» (the body is what «Что нового» shows), tag `vX.Y.Z` on it,
+   `git push origin main vX.Y.Z`.
+4. CI green → the release is published; installing it from GitHub stays an explicit owner decision.
+
+A problem found after the tag (skipped or failed optional live check) →
+`gh release edit vX.Y.Z --repo enkeym/tunnel-vpn --draft=true` at once (a draft is
+invisible to the update check); install its setup (`gh release download`, SHA256 against
+`SHA256SUMS.txt`) only with the owner's authorization, check, then `--draft=false --latest`. Something wrong → fix
+and ask: new number or the tag moved.
