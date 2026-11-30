@@ -74,9 +74,10 @@ class FakeWFP:
         self.layer = False
 
     def present(self):
-        blocks = {(layer, action) for layer, action, conditions in self.rules
-                  if action == killguard.BLOCK and not conditions}
-        return {(layer, killguard.BLOCK) for layer in killguard.LAYERS} <= blocks
+        return killguard._complete(
+            (bytes(killguard.GUID.parse(layer)), action,
+             killguard._taken(conditions))
+            for layer, action, conditions in self.rules)
 
     def sublayer(self):
         self.trace.append(("sublayer",))

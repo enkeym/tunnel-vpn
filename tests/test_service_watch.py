@@ -1469,6 +1469,61 @@ def test_startup_keeps_existing_guard_during_autostart(
     assert not wfp.present()
 
 
+def _startup_policy(wfp, policy):
+    if policy == "legacy":
+        wfp.sublayer()
+        for layer in killguard.LAYERS:
+            wfp.add(layer, killguard.BLOCK)
+    elif policy == "partial":
+        wfp.sublayer()
+        wfp.add(killguard.LAYERS[0], killguard.BLOCK)
+    else:
+        killguard.apply(tunnels.load())
+        key, field, value = {
+            "wrong-port": (killguard.PORT, "u16", 68),
+            "wrong-proto": (killguard.PROTOCOL, "u8", 6),
+        }.get(policy, ("", "", 0))
+        if key:
+            guid = bytes(killguard.GUID.parse(key))
+            for _, _, conditions in wfp.rules:
+                for condition in conditions:
+                    if bytes(condition.key) == guid:
+                        setattr(condition.value, field, value)
+
+
+@pytest.mark.parametrize("policy", ["complete", "legacy", "partial",
+                                    "wrong-port", "wrong-proto"])
+def test_запуск_обновляет_защиту_без_dhcp(monkeypatch, wfp, tmp_path, policy):
+    data = {"kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True}]}
+    core, _, _ = _start_only_env(monkeypatch, tmp_path, data)
+    core.server = types.SimpleNamespace(serve_forever=lambda: None)
+    guard_at_thread = []
+
+    def thread(target, args=(), kwargs=None, daemon=None):
+        guard_at_thread.append(wfp.present())
+        return types.SimpleNamespace(start=lambda: None)
+
+    monkeypatch.setattr(service, "threading",
+                        types.SimpleNamespace(Thread=thread, Event=threading.Event))
+    monkeypatch.setattr(service.winnet, "on_error", None)
+    monkeypatch.setattr(core, "_migrate", lambda: None)
+    monkeypatch.setattr(service.Core, "autostart_enabled", staticmethod(lambda: True))
+
+    _startup_policy(wfp, policy)
+    wfp.trace.clear()
+
+    core.start()
+
+    if policy == "complete":
+        assert wfp.trace == []
+    else:
+        assert wfp.trace[0][0] == "clear"
+    assert wfp.present()
+    assert guard_at_thread and all(guard_at_thread)
+    assert core.tunnel.uplink is None
+
+
 def test_выключение_человеком_отменяет_повторы(monkeypatch):
     core = _core(monkeypatch)
     core.tunnel.fail = True

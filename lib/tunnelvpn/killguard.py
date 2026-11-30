@@ -71,11 +71,13 @@ class V4Mask(ct.Structure):
 SUBLAYER = GUID.parse("86d19615-41b5-4af0-b246-b62765076542")
 LAYERS = ("c38d57d1-05a7-4c33-904f-7fbceee60e82",
           "4a72393b-319f-44bc-84c3-ba54dcb3b6b4")
+DHCP = ((68, 67), (546, 547))
 APP = "d78e1e87-8644-4ea5-9437-d809ecefc971"
 INTERFACE = "4cd62a49-59c3-4969-b7f3-bda5d32890a4"
 FLAGS = "632ce23b-5167-435c-86d7-e903684aa80c"
 REMOTE = "b235ae9a-1d64-49b8-a44c-5ff3d9095045"
 PORT = "c35a604d-d22b-4e1a-91b4-68f674ee674b"
+LOCAL_PORT = "0c1ba1af-5765-453f-af22-a8f791ac775b"
 PROTOCOL = "3971ef2b-623e-4f9a-8cb1-6e79b806b9a7"
 PERMIT = 0x1002
 BLOCK = 0x1001
@@ -93,6 +95,62 @@ def _condition(key, kind, value, match=0):
     result = Condition(GUID.parse(key), match, Value(kind, data))
     result._keep = value
     return result
+
+
+def _value(condition):
+    kind = condition.value.type
+    if kind == 1:
+        return condition.value.u8
+    if kind == 2:
+        return condition.value.u16
+    if kind == 3:
+        return condition.value.u32
+    if kind == 4:
+        return condition.value.u64
+    return None
+
+
+def _taken(conditions):
+    return tuple((bytes(condition.key), condition.value.type, _value(condition))
+                 for condition in conditions)
+
+
+def _dhcp(conditions):
+    ports = {}
+    for key, kind, value in conditions:
+        if key == bytes(GUID.parse(LOCAL_PORT)) and kind == 2:
+            ports["local"] = value
+        elif key == bytes(GUID.parse(PORT)) and kind == 2:
+            ports["remote"] = value
+        elif key == bytes(GUID.parse(PROTOCOL)) and kind == 1:
+            ports["proto"] = value
+        else:
+            return None
+    if len(conditions) != 3 or ports.get("proto") != 17:
+        return None
+    return ports.get("local"), ports.get("remote")
+
+
+def _rule(entity):
+    return (GUID.from_buffer_copy(bytes(entity.key)), bytes(entity.layer),
+            entity.action.type,
+            _taken(entity.conditions[i] for i in range(entity.count)))
+
+
+def _complete(rules):
+    rules = list(rules)
+    for index, layer in enumerate(LAYERS):
+        block = dhcp = False
+        for rule_layer, action, conditions in rules:
+            if rule_layer != bytes(GUID.parse(layer)):
+                continue
+            if action == BLOCK and not conditions:
+                block = True
+            elif action == PERMIT and _dhcp(conditions) == DHCP[index]:
+                dhcp = True
+        if not (block and dhcp):
+            return False
+    return True
 
 
 class Engine:
@@ -159,9 +217,7 @@ class Engine:
                     for i in range(count.value):
                         rule = entries[i].contents
                         if bytes(rule.sublayer) == bytes(SUBLAYER):
-                            rules.append((GUID.from_buffer_copy(bytes(rule.key)),
-                                          bytes(rule.layer), rule.action.type,
-                                          rule.count))
+                            rules.append(_rule(rule))
                 finally:
                     self.api.FwpmFreeMemory0(ct.byref(entries))
                 if count.value < 256:
@@ -171,9 +227,8 @@ class Engine:
         return rules
 
     def present(self):
-        blocks = {(layer, action) for _, layer, action, count in self._ours()
-                  if action == BLOCK and count == 0}
-        return {(bytes(GUID.parse(layer)), BLOCK) for layer in LAYERS} <= blocks
+        return _complete((layer, action, conditions)
+                         for _, layer, action, conditions in self._ours())
 
     def clear(self):
         for key, *_ in self._ours():
@@ -238,7 +293,7 @@ def apply(data, tun_index=None):
             return
         engine.sublayer()
         luid = engine.luid(tun_index) if tun_index is not None else None
-        for layer in LAYERS:
+        for index, layer in enumerate(LAYERS):
             if os.path.isfile(paths.SINGBOX):
                 with engine.app(os.path.abspath(paths.SINGBOX)) as app:
                     engine.add(layer, PERMIT, app)
@@ -249,6 +304,10 @@ def apply(data, tun_index=None):
             with engine.app(sys.executable) as app:
                 engine.add(layer, PERMIT, app, _condition(PORT, 2, 53),
                            _condition(PROTOCOL, 1, 17))
+            local, remote = DHCP[index]
+            engine.add(layer, PERMIT, _condition(LOCAL_PORT, 2, local),
+                       _condition(PORT, 2, remote),
+                       _condition(PROTOCOL, 1, 17))
             engine.add(layer, PERMIT, _condition(FLAGS, 3, 1, match=6))
             if luid is not None:
                 engine.add(layer, PERMIT, _condition(INTERFACE, 4, luid))
