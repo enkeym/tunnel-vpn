@@ -134,6 +134,7 @@ def _core(monkeypatch):
     core._tests_lock, core._trial_locks = threading.Lock(), {}
     core._test_queues, core._test_workers = {}, {}
     core._test_busy = set()
+    monkeypatch.setattr(core, "_test_active", lambda *args, **kwargs: None)
     core.prober = probe.Prober()
     core.tunnel = _Tunnel(core.prober)
     core.logged = []
@@ -2148,6 +2149,9 @@ def _spare_confs(monkeypatch, core, answers, during=None, t=HOME_T):
     случается, пока идёт проверка."""
     tried, made = [], []
     t = dict(t)
+    state = {"active": t["active"]}
+    real_load, real_find, real_save = tunnels.load, tunnels.find, tunnels.save
+    real_confs = tunnels.list_confs
 
     def run_test(t, name, alone=False, settle=False):
         tried.append((name, alone))
@@ -2155,15 +2159,29 @@ def _spare_confs(monkeypatch, core, answers, during=None, t=HOME_T):
             during()
         return answers[name], ""
 
+    def load():
+        return real_load()
+
+    def find(data, tid):
+        return t if tid == t["id"] else real_find(data, tid)
+
+    def confs(tid, proto="wg"):
+        return (list(answers) if tid == t["id"]
+                else real_confs(tid, proto))
+
+    def save(data):
+        if t["active"] != state["active"]:
+            state["active"] = t["active"]
+            made.append((t["id"], t["active"]))
+        real_save(data)
+
     monkeypatch.setattr(core, "_spares", lambda tid, *a, **k: (t, list(answers)))
     monkeypatch.setattr(core, "_run_test", run_test)
     monkeypatch.setattr(core, "_conf_stamp", lambda tid, name, proto="wg": None)
-    def set_active(name, tunnel=""):
-        made.append((tunnel, name))
-        t["active"] = name
-        return {"ok": True}
-
-    monkeypatch.setattr(core, "_set_active", set_active)
+    monkeypatch.setattr(tunnels, "load", load)
+    monkeypatch.setattr(tunnels, "find", find)
+    monkeypatch.setattr(tunnels, "list_confs", confs)
+    monkeypatch.setattr(tunnels, "save", save)
     return tried, made
 
 
@@ -3815,8 +3833,12 @@ def test_запасной_применяется_без_своего_переб�
     t = {"id": "home", "name": "Личный", "active": "a", "proto": "wg"}
     seen = []
     monkeypatch.setattr(core, "_conf_stamp", lambda *args: None)
-    monkeypatch.setattr(core, "_set_active",
-                        lambda name, tunnel="": {"ok": True})
+    data = {"tunnels": [t]}
+    monkeypatch.setattr(tunnels, "load", lambda: data)
+    monkeypatch.setattr(tunnels, "find", lambda d, tid: t)
+    monkeypatch.setattr(tunnels, "list_confs",
+                        lambda tid, proto="wg": ["a", "b"])
+    monkeypatch.setattr(tunnels, "save", lambda d: None)
     monkeypatch.setattr(core, "_apply_locked",
                         lambda **kwargs: seen.append(kwargs.get("failover", "нет"))
                         or {"ok": False, "error": "нет"})
