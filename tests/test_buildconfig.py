@@ -298,6 +298,7 @@ def peer(tmp_path, monkeypatch):
     """Конфиг с именем сервера, файл прошлых адресов во временной папке."""
     monkeypatch.setattr(paths, "PEER_IPS_FILE", str(tmp_path / "peer-ips.json"))
     monkeypatch.setattr(buildconfig, "SYSTEM_DNS_WAIT", 0.2)
+    buildconfig._peer_cache.clear()
     asked = []
 
     def via(name, server, timeout=4.0, port=53):
@@ -350,6 +351,57 @@ def test_при_поднятом_vpn_имя_пира_у_dns_сети(peer, monke
     assert ep["peers"][0]["address"] == "10.20.0.1"
     assert asked == [("127.0.0.1", 5353)]
     assert _known(tmp_path) == {"vpn.example.com": "10.20.0.1"}
+
+
+def _counting_dns(monkeypatch, answer, asked=None):
+    asked = [] if asked is None else asked
+
+    def getaddrinfo(name, *a, **kw):
+        asked.append(name)
+        if isinstance(answer, Exception):
+            raise answer
+        return [(None, None, None, "", (answer, 0))]
+    monkeypatch.setattr(buildconfig.socket, "getaddrinfo", getaddrinfo)
+    return asked
+
+
+def test_повторный_резолв_в_той_же_сети_без_dns(peer, monkeypatch):
+    monkeypatch.setattr(buildconfig.winnet, "default_route",
+                        lambda: ("eth0", "192.168.1.1"))
+    asked = _counting_dns(monkeypatch, "10.20.0.1")
+
+    first = buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+    second = buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+
+    assert (first, second) == ("10.20.0.1", "10.20.0.1")
+    assert asked == ["vpn.example.com"]
+
+
+def test_смена_сети_резолвит_адрес_заново(peer, monkeypatch):
+    net = ["eth0", "192.168.1.1"]
+    monkeypatch.setattr(buildconfig.winnet, "default_route",
+                        lambda: tuple(net))
+    asked = _counting_dns(monkeypatch, "10.20.0.1")
+
+    first = buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+    net[:] = ["wlan0", "10.0.0.1"]
+    _counting_dns(monkeypatch, "10.20.0.2", asked)
+    second = buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+
+    assert (first, second) == ("10.20.0.1", "10.20.0.2")
+    assert asked == ["vpn.example.com", "vpn.example.com"]
+
+
+def test_протухший_адрес_резолвится_заново(peer, monkeypatch):
+    monkeypatch.setattr(buildconfig.winnet, "default_route",
+                        lambda: ("eth0", "192.168.1.1"))
+    monkeypatch.setattr(buildconfig, "PEER_IP_TTL", 0.0)
+    asked = _counting_dns(monkeypatch, "10.20.0.1")
+
+    buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+    buildconfig.resolve_peer("vpn.example.com", "main", lambda _l: None)
+
+    assert asked == ["vpn.example.com", "vpn.example.com"]
 
 
 def test_dns_сети_молчит_берётся_прошлый_адрес(peer, monkeypatch, tmp_path):

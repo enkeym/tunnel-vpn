@@ -19,7 +19,6 @@ PowerShell не запускается вовсе: не ответил WMI — �
 """
 
 import ctypes
-import json
 import os
 import queue
 import random
@@ -27,8 +26,6 @@ import re
 import socket
 import struct
 import threading
-
-from . import settings, update
 
 # Последняя причина, по которой запрос не удался. Наружу ошибки не летят:
 # уборка обязана доходить до конца даже тогда, когда всё вокруг уже сломано,
@@ -566,107 +563,20 @@ def _interface_alias(if_index):
     return rows[0].get("InterfaceAlias", "") if rows else ""
 
 
-_V6_FIND_PS = """$ErrorActionPreference = 'Stop'
-try {{
-    $rule = @(Get-NetFirewallRule -Name {name} -ErrorAction SilentlyContinue)
-    if ($rule.Count -eq 0) {{
-        $rule = @(Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue)
-    }}
-    if ($rule.Count -eq 0) {{
-        [pscustomobject]@{{state = 'missing'}} | ConvertTo-Json -Compress
-        exit 0
-    }}
-    $filters = @($rule[0] | Get-NetFirewallInterfaceFilter -ErrorAction Stop)
-    if ($filters.Count -eq 0) {{
-        [pscustomobject]@{{state = 'global'}} | ConvertTo-Json -Compress
-        exit 0
-    }}
-    [pscustomobject]@{{
-        state = 'found'
-        name = [string]$rule[0].Name
-        aliases = @($filters | ForEach-Object {{ @($_.InterfaceAlias) }})
-    }} | ConvertTo-Json -Compress
-}} catch {{
-    [pscustomobject]@{{state = 'error'; error = [string]$_.Exception.Message}} |
-        ConvertTo-Json -Compress
-    exit 1
-}}
-"""
-
-_V6_SET_PS = """$ErrorActionPreference = 'Stop'
-try {{
-    $rule = Get-NetFirewallRule -Name {name} -ErrorAction Stop
-    $rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop |
-        Set-NetFirewallInterfaceFilter -InterfaceAlias {alias} -ErrorAction Stop
-    [pscustomobject]@{{state = 'updated'}} | ConvertTo-Json -Compress
-}} catch {{
-    [pscustomobject]@{{state = 'error'; error = [string]$_.Exception.Message}} |
-        ConvertTo-Json -Compress
-    exit 1
-}}
-"""
-
-
-def _v6_json(script):
-    r = settings._run([update._powershell(), *update._PS_ARGS,
-                       "-EncodedCommand", update._encode(script)], timeout=60)
-    if r is None:
-        return {"state": "error", "error": "PowerShell не запустился"}
-    try:
-        data = json.loads(r.stdout.decode("utf-8-sig", "replace"))
-    except ValueError:
-        data = {}
-    if r.returncode != 0 or not isinstance(data, dict):
-        error = data.get("error") if isinstance(data, dict) else ""
-        if not error:
-            error = r.stderr.decode("utf-8", "replace").strip()
-        return {"state": "error", "error": error or "PowerShell ответил не то"}
-    return data
-
-
-def _v6_aliases(data):
-    aliases = data.get("aliases")
+def _v6_on(fw):
+    rule = fw.Rules.Item(V6_RULE)
+    aliases = getattr(rule, "Interfaces", None)
     if isinstance(aliases, str):
         aliases = [aliases]
-    if not isinstance(aliases, list):
-        return []
-    return [alias for alias in aliases if isinstance(alias, str)]
+    return [a for a in aliases or () if isinstance(a, str)]
 
 
-def v6_block(uplink_index):
-    """Блокирует исходящий IPv6 через физический аплинк. Идемпотентно.
-
-    Только на аплинке, а не на всех интерфейсах: если личный сервер выдал
-    v6-адрес, IPv6 законно идёт через tun, и общий запрет сломал бы его.
-    Возвращает, стоит ли правило после вызова.
-    """
+def _v6_add(fw, alias):
     global last_error
-    last_error = ""
-    alias = _interface_alias(uplink_index)
-    found = _v6_json(_V6_FIND_PS.format(name=update._q(V6_RULE)))
-    if found.get("state") == "global":
-        return True
-    if found.get("state") == "found":
-        if not alias or alias in _v6_aliases(found):
-            return True
-        name = found.get("name")
-        result = _v6_json(_V6_SET_PS.format(
-            name=update._q(name if isinstance(name, str) and name else V6_RULE),
-            alias=update._q(alias)))
-        if result.get("state") == "updated":
-            return True
-        last_error = ("брандмауэр: правило IPv6 не переведено на "
-                      f"«{alias}»: {result.get('error') or 'без причины'}")
-        return False
-    if found.get("state") != "missing":
-        last_error = ("брандмауэр: правило IPv6 не проверено: "
-                      f"{found.get('error') or 'без причины'}")
-        return False
     if v6_blocked():
         return True
     try:
         import win32com.client
-        fw = _firewall()
         rule = win32com.client.Dispatch("HNetCfg.FWRule")
         rule.Name = V6_RULE
         rule.Description = "Пока поднят туннель TunnelVPN. Снимается при выключении."
@@ -684,6 +594,39 @@ def v6_block(uplink_index):
         return True
     last_error = last_error or "брандмауэр не создал правило"
     return False
+
+
+def v6_block(uplink_index):
+    """Блокирует исходящий IPv6 через физический аплинк. Идемпотентно.
+
+    Только на аплинке, а не на всех интерфейсах: если личный сервер выдал
+    v6-адрес, IPv6 законно идёт через tun, и общий запрет сломал бы его.
+    Возвращает, стоит ли правило после вызова.
+    """
+    global last_error
+    last_error = ""
+    try:
+        fw = _firewall()
+    except Exception as exc:                               # noqa: BLE001
+        last_error = f"брандмауэр: правило IPv6 не проверено: {exc}"
+        return False
+    try:
+        on = _v6_on(fw)
+    except Exception:                                      # noqa: BLE001
+        on = None
+    if on is None:
+        return _v6_add(fw, _interface_alias(uplink_index))
+    if not on:
+        return True
+    alias = _interface_alias(uplink_index)
+    if not alias or alias in on:
+        return True
+    try:
+        fw.Rules.Remove(V6_RULE)
+    except Exception as exc:                               # noqa: BLE001
+        last_error = f"брандмауэр: правило IPv6 не снято: {exc}"
+        return False
+    return _v6_add(fw, alias)
 
 
 def v6_unblock():

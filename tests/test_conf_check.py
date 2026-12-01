@@ -333,6 +333,7 @@ def core(monkeypatch):
     core._tests_lock, core._trial_locks = threading.Lock(), {}
     core._test_queues, core._test_workers = {}, {}
     core._test_busy = set()
+    core.busy = ""
     core.log = lambda line: None
     core.tunnel = _Tunnel()
     core.prober = probe.Prober()

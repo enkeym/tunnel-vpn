@@ -3,6 +3,7 @@ import base64
 import os
 import shutil
 import threading
+import time
 import types
 from urllib.parse import quote, urlencode
 
@@ -248,6 +249,45 @@ def test_включение_не_меняет_работающий_активн�
     assert core.tunnel.started == [""]
 
 
+def test_включение_верит_недавнему_up_в_той_же_сети(monkeypatch):
+    core, reply = _start_core(monkeypatch, _link(),
+                              _link(uuid=UUID2, name="Second", path="/b"))
+    sid, tid = reply["subscription"], reply["tunnel"]
+    subscriptions.set_auto(sid, True)
+    active = _tunnel({"tunnel": tid})["active"]
+    calls = []
+    _prober(core, monkeypatch, {active}, calls)
+    core.prober.snapshot = lambda: {"iface": "eth0", "gw": "192.168.1.1"}
+    core._remember_check({"iface": "eth0", "gw": "192.168.1.1",
+                          "tunnels": [{"id": tid, "check": "up"}]})
+
+    result = core.handle("start-only", {"tunnel": tid}, True)
+
+    assert result == {"ok": True}
+    assert calls == []
+    assert _tunnel({"tunnel": tid})["active"] == active
+    assert core.tunnel.started == [""]
+
+
+def test_включение_пробует_после_смены_сети(monkeypatch):
+    core, reply = _start_core(monkeypatch, _link(),
+                              _link(uuid=UUID2, name="Second", path="/b"))
+    sid, tid = reply["subscription"], reply["tunnel"]
+    subscriptions.set_auto(sid, True)
+    active = _tunnel({"tunnel": tid})["active"]
+    calls = []
+    _prober(core, monkeypatch, {active}, calls)
+    core.prober.snapshot = lambda: {"iface": "wlan0", "gw": "10.0.0.1"}
+    core._remember_check({"iface": "eth0", "gw": "192.168.1.1",
+                          "tunnels": [{"id": tid, "check": "up"}]})
+
+    result = core.handle("start-only", {"tunnel": tid}, True)
+
+    assert result == {"ok": True}
+    assert calls == [(active, True)]
+    assert core.tunnel.started == [""]
+
+
 def test_включение_без_рабочих_профилей_поднимает_текущий(monkeypatch):
     core, reply = _start_core(monkeypatch, _link(),
                               _link(uuid=UUID2, name="Second", path="/b"))
@@ -398,7 +438,7 @@ def test_включение_не_берёт_больше_лимита_канди
     subscriptions.set_auto(sid, True)
     active = _tunnel({"tunnel": tid})["active"]
     last = subscriptions.list_profiles(sid)[2]
-    monkeypatch.setattr(service, "AUTO_TRIES", 1)
+    monkeypatch.setattr(service, "AUTO_CANDIDATES", 1)
     calls = []
     _prober(core, monkeypatch, {last["id"]}, calls)
 
@@ -1486,9 +1526,41 @@ def test_ручной_выбор_отменяет_перебор(monkeypatch):
     result = core._start_locked(failover=True)
 
     assert result == {"ok": True}
+    assert core._spare_due > 0
+    core._spare_check(core._spare_cmd)
     assert len(calls) == 1
     assert taken == []
     assert (core._cmd, core._human) == (1, 1)
+    assert _tunnel({"tunnel": tid})["active"] == second["id"]
+
+
+def test_ручной_выбор_держит_сторожа(monkeypatch):
+    core, _reply, side = _fallback_core(
+        monkeypatch, _link(), _link(uuid=UUID2, name="Second", path="/b"))
+    core._manual_until = time.monotonic() + service.MANUAL_SETTLE
+    calls = []
+    monkeypatch.setattr(
+        core, "_finish_test",
+        lambda *a, **k: calls.append(a) or {"result": "up", "answer": ""})
+
+    assert core._fallback(side) is False
+    assert calls == []
+
+
+def test_ручной_выбор_сбрасывает_паузы(monkeypatch):
+    core, reply, tid = _failover_core(
+        monkeypatch, _link(), _link(uuid=UUID2, name="Second", path="/b"))
+    second = subscriptions.list_profiles(reply["subscription"])[1]
+    core._fallback_at = {tid: time.monotonic() + 60}
+    core._side_after = {tid: time.monotonic() + 60}
+    core._spare_due = time.monotonic()
+
+    core.handle("set-active", {"tunnel": tid, "name": second["id"]}, True)
+
+    assert core._manual_until > time.monotonic()
+    assert tid not in core._fallback_at
+    assert tid not in core._side_after
+    assert core._spare_due == 0
     assert _tunnel({"tunnel": tid})["active"] == second["id"]
 
 
@@ -1514,6 +1586,7 @@ def test_ручной_выбор_во_время_проверки_резерва
     result = core._start_locked(failover=True)
 
     assert result == {"ok": True}
+    core._spare_check(core._spare_cmd)
     assert calls == []
     assert taken == []
     assert (core._cmd, core._human) == (1, 1)
@@ -1638,6 +1711,7 @@ def test_прерванный_перебор_оставляет_туннель(m
     monkeypatch.setattr(core, "_finish_test", probe)
 
     assert core._start_locked(failover=True) == {"ok": True}
+    core._spare_check(core._spare_cmd)
     assert len(calls) == 1
     assert core.tunnel.uplink is not None
     assert _tunnel({"tunnel": tid})["active"] == second["id"]
@@ -1648,11 +1722,14 @@ def test_прерванный_перебор_оставляет_туннель(m
     tunnels.save(data)
     core.tunnel.cancel.clear()
     core.tunnel.uplink = None
+    core._manual_until = 0.0
 
     def stop_probe(t, name, **kwargs):
         core.tunnel.cancel.set()
         return {"result": "down", "answer": ""}
     monkeypatch.setattr(core, "_finish_test", stop_probe)
 
-    assert core._start_locked(failover=True) == {"ok": True, "cancelled": True}
-    assert core.tunnel.uplink is None
+    assert core._start_locked(failover=True) == {"ok": True}
+    core._spare_check(core._spare_cmd)
+    assert core.tunnel.cancel.is_set()
+    assert core.tunnel.uplink is not None

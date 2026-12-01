@@ -61,6 +61,7 @@ CONF_OPS = frozenset({
     "dedupe-subscriptions", "set-allow-private"})
 JOBS_KEPT = 20
 AUTO_TRIES = 8
+AUTO_CANDIDATES = 2
 AUTO_BUDGET = 60.0
 AMNEZIA_TRIAL = "amnezia"
 # Сколько кругов пробера (по FAST_EVERY) новая сеть должна продержаться,
@@ -102,6 +103,7 @@ DEAD_RE = re.compile(
 DEAD_HITS = 3
 DEAD_WINDOW = 60.0
 DEAD_GAP = 60.0
+MANUAL_SETTLE = 10.0
 LONG_CLOSED_RE = re.compile(
     r"ERROR \[(\d+) (?:(\d+)m)?([\d.]+)(m?s)\] connection: connection "
     r"(?:download|upload) closed: close \S+ (?:\S+->)?(\S+): ")
@@ -408,6 +410,9 @@ class Core:
     _kicked = ()
     _fallback_at = {}
     _spares_next = {}
+    _manual_until = 0.0
+    _spare_due = 0.0
+    _spare_cmd = 0
     # Когда проверка выхода впервые сказала, что через основной его нет (time.monotonic).
     _silent_at = 0.0
     # Сколько ещё проверок основного после сна до переподключения (_wake_dead).
@@ -555,8 +560,22 @@ class Core:
             with self._cmd_lock:
                 self._human += 1
                 self._cmd += 1
+                self._manual_until = max(self._manual_until,
+                                         time.monotonic() + MANUAL_SETTLE)
+                tid = payload.get("tunnel", "")
+                self._spare_due = 0.0
+                self._fallback_at = {k: v for k, v in
+                                     getattr(self, "_fallback_at", {}).items()
+                                     if k != tid}
+                self._side_after = {k: v for k, v in
+                                    getattr(self, "_side_after", {}).items()
+                                    if k != tid}
+                if not tid or tid == getattr(getattr(self, "tunnel", None),
+                                             "main_id", None):
+                    self._back_at = 0.0
+                    self._back_wait = 0.0
+                    self._silent_at = 0.0
                 if op == "set-active":
-                    tid = payload.get("tunnel", "")
                     self._spares_next = {
                         k: v for k, v in self._spares_next.items() if k != tid}
         with tunnels.LOCK:
@@ -912,15 +931,36 @@ class Core:
             out[tid] = rec.get("result", "") if fresh else ""
         return out
 
+    def _last_up_here(self, t, name):
+        """Прошлая проверка этого конфига была up в той же сети: проба не нужна."""
+        try:
+            with open(LAST_CHECK_FILE, encoding="utf-8") as fh:
+                saved = json.load(fh)
+        except (OSError, ValueError):
+            return False
+        rec = saved.get(t["id"]) if isinstance(saved, dict) else None
+        if not isinstance(rec, dict):
+            return False
+        snap = getattr(self.prober, "snapshot", None)
+        if snap is None:
+            return False
+        st = snap()
+        net = [st.get("iface"), st.get("gw") or ""]
+        return (rec.get("name") == name and rec.get("result") == "up"
+                and rec.get("net") == net
+                and rec.get("stamp") == self._conf_stamp(
+                    t["id"], name, t.get("proto", "wg")))
+
     def _remember_check(self, st):
         """Запоминает итог проверки при поднятом туннеле: up и error из
         st["tunnels"]; «не с чем проверить» и не поднятый — без итога."""
         # rules — сервер отвечал, не подошли правила: конфиг работал.
         result = {t["id"]: {"up": "up", "rules": "up", "error": "error"}.get(t.get("check"), "")
                   for t in st.get("tunnels") or []}
+        net = [st.get("iface"), st.get("gw") or ""]
         data = {tid: {"name": n, "stamp": self._conf_stamp(
                           tid, n, self._proto_of(self._tunnels(), tid)),
-                      "result": result.get(tid, "")}
+                      "result": result.get(tid, ""), "net": net}
                 for tid, n in self._in_use().items() if n}
         try:
             paths.ensure_dirs()
@@ -1041,6 +1081,8 @@ class Core:
                     return
                 t, name, swap = q.popleft()
                 self._test_busy.add((tid, name))
+            while self.busy:
+                time.sleep(probe.SETTLE_PAUSE)
             self._test_job(t, name, swap)
 
     def _test_job(self, t, name, swap=0.0):
@@ -1344,6 +1386,7 @@ class Core:
                 self.log("→ конфигов нет — включать нечего")
                 return {"ok": False, "error": NO_CONFS}
             self.busy = "переподключаю" if reconnect else "включаю"
+            self._spare_due = 0.0
             was_up = keep_guard or (reconnect and (
                 self.tunnel.uplink is not None or self._guard_on()))
             if reconnect:
@@ -1421,27 +1464,8 @@ class Core:
                 self.log(f"!! {tunnel.ROUTE_UNKNOWN}")
                 return {"ok": False, "error": tunnel.ROUTE_UNKNOWN}
             if not err and failover and self.tunnel.main is not None:
-                main = self.tunnel.main
-                keep, names = self._spares(main.tid)
-                if keep is not None and names and not self._spare_works(main.tid):
-                    result = self._try_spares_marked(
-                            main.tid,
-                            lambda t, name, auto=None: self._take_spare(
-                                t, name, locked=True, auto=auto),
-                            lambda: (command != self._cmd
-                                     or self.tunnel.cancel.is_set()
-                                     or self.prober.stop_event.is_set()),
-                            len(names))
-                    if not result["ok"]:
-                        if result.get("cancelled"):
-                            if (self.tunnel.cancel.is_set()
-                                    or self.prober.stop_event.is_set()):
-                                err = tunnel.CANCELLED
-                            else:
-                                self.log("→ перебор запасных прерван — "
-                                         "туннель оставляю")
-                        else:
-                            err = result["error"]
+                self._spare_cmd = command
+                self._spare_due = time.monotonic()
             took = time.monotonic() - began
             if err == tunnel.CANCELLED:
                 self.log(f"→ включение отменено через {took:.1f} с — убираю")
@@ -1691,14 +1715,21 @@ class Core:
 
     def _do_stop(self):
         """«Выключить» человека: идущее включение отменяет (_command)."""
-        return self._command(("stop",), lambda: self._stop_locked(release_guard=True))
+        reply = self._command(
+            ("stop",),
+            lambda: self._stop_locked(release_guard=True, probe=False))
+        self._probe_now()
+        return reply
 
-    def _stop_locked(self, release_guard=False):
+    def _stop_locked(self, release_guard=False, probe=True):
         """Снимает туннель; замок уже взят."""
         try:
             self._retry_left = 0
             self._retry_only = ""
             self.pending_apply = False
+            self._spare_due = 0.0
+            self._spare_cmd = 0
+            self._manual_until = 0.0
             self.busy = "выключаю"
             self._flush_paths()
             self.tunnel.stop()
@@ -1711,7 +1742,8 @@ class Core:
             self.last_error = ""
             return {"ok": True}
         finally:
-            self._probe_now()
+            if probe:
+                self._probe_now()
             self.busy = ""
 
     def _guard_on(self):
@@ -1810,6 +1842,13 @@ class Core:
         if self.busy or self.lock.locked():
             return None, 0, retry_at
         self._round_human = self._human
+        due_now = time.monotonic()
+        if self._spare_due and due_now >= self._spare_due:
+            if due_now < self._manual_until:
+                self._spare_due = self._manual_until
+            else:
+                self._spare_due = 0.0
+                self._spare_check(self._spare_cmd)
         st = self.prober.snapshot()
         cur = (st.get("iface"), st.get("gw") or "")
         had = self.tunnel.uplink
@@ -2118,6 +2157,8 @@ class Core:
         # его таймауты и замеры от прежних процессов: 9 октября так сторож после
         # перезапуска назвал свежий процесс «не запущенным» и увёл выход на 17 с напрямую.
         if self._round_human != self._human:
+            return
+        if time.monotonic() < self._manual_until:
             return
         dead = self._dead_tunnels(sides, lines)
         main = self.tunnel.main
@@ -2452,6 +2493,8 @@ class Core:
         DEAD_GAP на туннель. Назад на прежний конфиг сам не возвращается: это
         решает человек."""
         now = time.monotonic()
+        if now < self._manual_until:
+            return False
         if now < self._fallback_at.get(side.tid, 0.0):
             return False
         self._fallback_at = {**self._fallback_at, side.tid: now + DEAD_GAP}
@@ -2771,6 +2814,29 @@ class Core:
         finally:
             if not locked:
                 self.lock.release()
+
+    def _spare_check(self, command):
+        if time.monotonic() < self._manual_until:
+            return
+        self._round_human = self._human
+        main = getattr(self.tunnel, "main", None)
+        if main is None or getattr(self.tunnel, "uplink", None) is None:
+            return
+        if (command != self._cmd or self.tunnel.cancel.is_set()
+                or self.prober.stop_event.is_set()):
+            return
+        keep, names = self._spares(main.tid)
+        if keep is None or not names or self._spare_works(main.tid):
+            return
+        result = self._try_spares_marked(
+            main.tid, self._take_spare,
+            lambda: (command != self._cmd or self.tunnel.cancel.is_set()
+                     or self.prober.stop_event.is_set()),
+            len(names))
+        if result.get("cancelled"):
+            self.log("→ перебор запасных прерван — туннель оставляю")
+        elif not result["ok"]:
+            self.log(f"!! перебор запасных: {result['error']}")
 
     def _restart_side(self, side):
         """Перезапуск процесса одного туннеля — под замком start/stop: «Выключить»
@@ -3675,6 +3741,8 @@ class Core:
                 return False
             return True
 
+        if active and self._last_up_here(t, active):
+            return done(active, "")
         if active:
             if probe(active):
                 if stale():
@@ -3682,7 +3750,7 @@ class Core:
                 return done(active, "")
             if stale():
                 return done("", "время автоподбора вышло")
-        for name in [pid for pid in marks if pid != active][:AUTO_TRIES]:
+        for name in [pid for pid in marks if pid != active][:AUTO_CANDIDATES]:
             if stale():
                 return done("", "время автоподбора вышло")
             if not probe(name):
