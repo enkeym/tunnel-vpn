@@ -1516,14 +1516,17 @@ class Tunnel:
                     self.log(f"→ убран остаточный маршрут {prefix}")
 
         # 5. IPv6 — на случай, если прошлый запуск убили жёстко.
-        winnet.v6_unblock()
         # Правило NRPT смотрит на DNS туннеля, которого после стопа нет:
         # оставшись, оно сломало бы корп-домены без туннеля совсем.
-        winnet.nrpt_clear()
-
         # 6. Кеш резолвера: в нём осели ответы корп-DNS, недоступного без
         # туннеля, и без сброса корп-домены висят ещё несколько минут.
-        winnet.flush_dns()
+        jobs = [threading.Thread(target=job, daemon=True)
+                for job in (winnet.v6_unblock, winnet.nrpt_clear,
+                            winnet.flush_dns)]
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join()
 
         self._verify_clean()
         # Индекс переиспользуется системой — держать его до следующего запуска
@@ -1704,7 +1707,7 @@ def _end(proc):
         return
     proc.terminate()
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
         # Дожидаемся смерти: новый боковой процесс займёт тот же порт socks.

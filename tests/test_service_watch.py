@@ -2216,6 +2216,8 @@ def test_перебор_продолжается_после_неудачного
     _reload(monkeypatch, core, reload)
 
     reply = core._do_start(failover=True) if manual else {"ok": core._fallback(home)}
+    if manual:
+        core._spare_check(core._spare_cmd)
 
     assert reply["ok"]
     assert tried == [("nl-2", True), ("nl-3", True)]
@@ -2241,13 +2243,17 @@ def test_ошибка_только_после_исчерпания_группы(
         monkeypatch, core, {"nl-2": "error", "nl-3": "error"}, during=during)
 
     reply = core._do_start(failover=True) if manual else {"ok": core._fallback(home)}
+    if manual:
+        assert reply["ok"]
+        core._spare_check(core._spare_cmd)
+        assert core.tunnel.uplink is not None
+        assert any("Ни один конфиг" in line for line in core.logged)
+    else:
+        assert not reply["ok"]
+        assert "Ни один конфиг" in core.last_error
 
-    assert not reply["ok"]
     assert tried == [("nl-2", True), ("nl-3", True)]
     assert made == []
-    assert "Ни один конфиг" in core.last_error
-    if manual:
-        assert core.tunnel.uplink is None
 
 
 def test_последняя_успешная_проба_не_дублируется_перед_применением(monkeypatch):
@@ -3287,7 +3293,8 @@ def test_ручное_включение_резервы_перебирает(mon
                         lambda *args, **kwargs: tried.append("перебор")
                         or {"ok": False, "error": "нет"})
 
-    assert core._do_start(failover=True) == {"ok": False, "error": "нет"}
+    assert core._do_start(failover=True) == {"ok": True}
+    core._spare_check(core._spare_cmd)
 
     assert tried == ["перебор"]
 

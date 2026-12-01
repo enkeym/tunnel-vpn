@@ -282,6 +282,25 @@ def _usable_peer_ip(ip):
     return not (addr.is_loopback or addr.is_unspecified or addr.is_multicast)
 
 
+PEER_IP_TTL = 300.0
+# Удачные адреса этой сети: имя → (индекс интерфейса, шлюз, VPN, адрес, когда).
+_peer_cache = {}
+
+
+def _peer_net(net_dns):
+    iface, gw = winnet.default_route()
+    return iface, gw, bool(net_dns)
+
+
+def _cached_peer(name, key):
+    rec = _peer_cache.get(name)
+    if rec is None or rec[:3] != key:
+        return ""
+    if time.monotonic() - rec[4] > PEER_IP_TTL:
+        return ""
+    return rec[3]
+
+
 def _known_peer_ips():
     """Последние удачные адреса пиров: {имя: IPv4}."""
     try:
@@ -298,10 +317,11 @@ def _known_peer_ips():
     return out
 
 
-def _remember_peer_ip(name, ip):
+def _remember_peer_ip(name, ip, key=None):
     """Запоминает удачный адрес. Не вышло записать — не беда, сборка важнее."""
     if not _usable_peer_ip(ip):
         return
+    _peer_cache[name] = (*(key or _peer_net(False)), ip, time.monotonic())
     known = _known_peer_ips()
     if known.get(name) == ip:
         return
@@ -332,6 +352,13 @@ def resolve_peer(name, tag, log=print, net_dns=None):
     def phase(source):
         log(f"· фаза «DNS пира»: {time.monotonic() - began:.1f} с · {source}")
 
+    key = _peer_net(net_dns)
+    cached = _cached_peer(name, key)
+    if cached:
+        log(f"  [{tag}] {name} → {cached} (тот же адрес в этой сети)")
+        phase("кэш адреса пира")
+        return cached
+
     known = _known_peer_ips().get(name)
     if net_dns:
         ip = winnet.resolve4_via(name, "127.0.0.1", SYSTEM_DNS_WAIT, port=net_dns)
@@ -343,7 +370,7 @@ def resolve_peer(name, tag, log=print, net_dns=None):
             # пир, — первое, что нужно, когда сервер «не отвечает».
             log(f"  [{tag}] {name} → {ip} (DNS сети, VPN поднят)")
             phase("DNS сети")
-            _remember_peer_ip(name, ip)
+            _remember_peer_ip(name, ip, key)
             return ip
         if known:
             log(f"  [{tag}] {name}: DNS сети не ответил, беру прошлый адрес {known}")
@@ -376,7 +403,7 @@ def resolve_peer(name, tag, log=print, net_dns=None):
     else:
         log(f"  [{tag}] {name} → {ip} (системный DNS)")
         phase("системный DNS")
-    _remember_peer_ip(name, ip)
+    _remember_peer_ip(name, ip, key)
     return ip
 
 
