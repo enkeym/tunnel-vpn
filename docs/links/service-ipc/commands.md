@@ -46,6 +46,10 @@ paths:
   конфигов не меняет, шлюза и probe не трогает и в `lib/tunnelvpn/service.py:CONF_OPS` не входит.
 - Туннель в payload — ключ `tunnel` (id или имя), запасной — `kind` (`corp`/`personal`) у `add-config`,
   `remove-config`, `read-config`, `save-config`; `set-active` (USER_OPS) ↔ `lib/tunnelvpn/cli.py:main` (`use`).
+- `set-active`/`set-profile` в `lib/tunnelvpn/service.py:handle` до `tunnels.LOCK` поднимают `_human`/`_cmd`:
+  идущий перебор запасных (`_try_spares`) отменяется после текущего кандидата и не снимает поднятый туннель,
+  а выбор доводит следующий `apply`. `_take_spare` пишет `active` только если он не сменился с момента снимка
+  (иначе `cancelled`).
 - `save-config` (CONF_OPS) ↔ `lib/tunnelvpn/window.py:_edit_conf`: перезаписывает уже лежащий конфиг
   (`text`) — правка в Блокноте без прав. Новых файлов не создаёт, имя и туннель сверяет с
   `tunnels.list_confs`; текст проверяет `buildconfig.check_conf_text`, как `add-config`.

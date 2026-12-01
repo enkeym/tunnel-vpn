@@ -62,9 +62,15 @@ paths:
 - Профиль = `active` основного туннеля в `tunnels.json`: пишут `lib/tunnelvpn/tunnel.py:start(profile)`
   (проверка по `tunnels.list_confs` до остановки), `lib/tunnelvpn/service.py:_set_profile`, `_add_config`
   (через пункт туннеля — активный; авто в основной — запасным, `_keep_active`), `_remove_config` (удалён
-  активный → первый оставшийся), `_move_config` (полный конфиг между основным и своим «по списку»); читают
+  активный → первый оставшийся), `_move_config` (полный конфиг между основным и своим «по списку»),
+  `_take_spare` (отвечавший резерв — под `tunnels.LOCK, subscriptions.LOCK` и только если `active` не
+  сменился снимком); читают
   `tunnels.active_conf` (сборка) и `lib/tunnelvpn/probe.py:current_profile`. `state\profile` читает только
   переезд. «Уже работает» в `start` — по `Tunnel.profile` прошлого старта.
+- Перебор запасных `lib/tunnelvpn/service.py:_try_spares` с автоподбором ограничен `AUTO_TRIES`/`AUTO_BUDGET`,
+  без него — `FAILOVER_TRIES`/`FAILOVER_BUDGET`; исчерпание пишет последнего проверенного в `_spares_next`,
+  и следующий заход продолжает со следующего кандидата (указатель сбрасывают успешный `_take_spare`,
+  успешный `_start_locked` и `set-active`).
 - `state\peer-ips.json` (`paths.PEER_IPS_FILE`, `{имя пира: IPv4}`): пишет и читает только
   `lib/tunnelvpn/buildconfig.py:resolve_peer` (`_remember_peer_ip`, `_known_peer_ips`) — последний удачный
   адрес, когда не ответил ни системный, ни публичный DNS. Журнал запасного пути идёт через

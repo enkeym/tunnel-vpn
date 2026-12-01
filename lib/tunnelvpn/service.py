@@ -134,6 +134,8 @@ BACK_EVERY = 15.0
 RETRY_BACK_BUDGET = 8.0
 BACK_CONFIRM = probe.CHECK_WAIT
 SPARE_VERIFY_BUDGET = probe.SIDE_SETTLE + 5.0
+FAILOVER_TRIES = 2
+FAILOVER_BUDGET = 60.0
 # Пауза между кругами сторожа длиннее этого (при шаге FAST_EVERY) — компьютер спал:
 # после пробуждения сеть и туннель чаще всего и ломаются, и без отметки
 # о сне дыра в штампах журнала читается как зависшая служба.
@@ -405,6 +407,7 @@ class Core:
     # их запасные конфиги (_fallback), круг — не раньше _fallback_at этого туннеля.
     _kicked = ()
     _fallback_at = {}
+    _spares_next = {}
     # Когда проверка выхода впервые сказала, что через основной его нет (time.monotonic).
     _silent_at = 0.0
     # Сколько ещё проверок основного после сна до переподключения (_wake_dead).
@@ -548,6 +551,14 @@ class Core:
         правки conf\\ (CONF_OPS) идут по одной."""
         if op not in CONF_OPS:
             return self._handle(op, payload, trusted)
+        if op in ("set-active", "set-profile"):
+            with self._cmd_lock:
+                self._human += 1
+                self._cmd += 1
+                if op == "set-active":
+                    tid = payload.get("tunnel", "")
+                    self._spares_next = {
+                        k: v for k, v in self._spares_next.items() if k != tid}
         with tunnels.LOCK:
             return self._handle(op, payload, trusted)
 
@@ -1341,6 +1352,7 @@ class Core:
             began = time.monotonic()
             was = None
             picked, auto_was = "", None
+            command = self._cmd
             if only:
                 target, err = None, ""
                 if not reconnect:
@@ -1377,13 +1389,18 @@ class Core:
                     and self.tunnel.uplink is None):
                 picked, auto_err, auto_was = self._auto_select(only)
                 if auto_err:
-                    self.last_error = auto_err
-                    self.log(f"!! автоподбор профиля: {auto_err}")
-                    if retries:
-                        self._retry_left = retries
-                    if was:
-                        self._restore_flags(was)
-                    return {"ok": False, "error": auto_err}
+                    if (self.tunnel.cancel.is_set()
+                            or self.prober.stop_event.is_set()):
+                        self.last_error = auto_err
+                        self.log(f"!! автоподбор профиля: {auto_err}")
+                        if retries:
+                            self._retry_left = retries
+                        if was:
+                            self._restore_flags(was)
+                        return {"ok": False, "error": auto_err}
+                    self.log(f"!! автоподбор профиля: {auto_err} — поднимаю "
+                             f"с текущим active")
+                    picked = ""
                 if picked:
                     self.log(f"→ автоподбор профиля: «{picked}» отвечает")
             start_route = ""
@@ -1407,7 +1424,6 @@ class Core:
                 main = self.tunnel.main
                 keep, names = self._spares(main.tid)
                 if keep is not None and names and not self._spare_works(main.tid):
-                    command = self._cmd
                     result = self._try_spares_marked(
                             main.tid,
                             lambda t, name, auto=None: self._take_spare(
@@ -1417,8 +1433,15 @@ class Core:
                                      or self.prober.stop_event.is_set()),
                             len(names))
                     if not result["ok"]:
-                        err = (tunnel.CANCELLED if result.get("cancelled")
-                               else result["error"])
+                        if result.get("cancelled"):
+                            if (self.tunnel.cancel.is_set()
+                                    or self.prober.stop_event.is_set()):
+                                err = tunnel.CANCELLED
+                            else:
+                                self.log("→ перебор запасных прерван — "
+                                         "туннель оставляю")
+                        else:
+                            err = result["error"]
             took = time.monotonic() - began
             if err == tunnel.CANCELLED:
                 self.log(f"→ включение отменено через {took:.1f} с — убираю")
@@ -1462,6 +1485,8 @@ class Core:
             self._back_wait = 0.0
             self._silent_at = 0.0
             self._kicked, self._fallback_at = (), {}
+            with self._cmd_lock:
+                self._spares_next = {}
             # Личный мог не подняться: проверка выхода на подъёме должна знать
             # это до первого круга сторожа, иначе увидит «утечку».
             self.prober.new_route()
@@ -2500,8 +2525,15 @@ class Core:
         except (OSError, ValueError):
             profiles = []
         auto = {p["id"]: p["fingerprint"] for p in profiles} or None
-        deadline = time.monotonic() + AUTO_BUDGET
+        limit_tries = AUTO_TRIES if auto is not None else FAILOVER_TRIES
+        limit_budget = AUTO_BUDGET if auto is not None else FAILOVER_BUDGET
+        deadline = time.monotonic() + limit_budget
         tries = 0
+        last_checked = None
+        last = self._spares_next.get(tid)
+        if last in names:
+            at = names.index(last)
+            names = names[at + 1:] + names[:at + 1]
 
         def policy():
             now = self._auto_snapshot(tid)
@@ -2511,16 +2543,25 @@ class Core:
             return auto is not None and (policy() != auto
                                          or time.monotonic() >= deadline)
 
+        def limited():
+            if tries < limit_tries and time.monotonic() < deadline:
+                return None
+            with self._cmd_lock:
+                if last_checked is not None:
+                    self._spares_next = {**self._spares_next, tid: last_checked}
+            return {"ok": False,
+                    "error": (f"Автоподбор «{t['name']}» не уложился в лимит проверок"
+                              if auto is not None else
+                              f"Перебор «{t['name']}» не уложился в лимит проверок")}
+
         for name in names:
             if cancelled():
                 return {"ok": False, "cancelled": True}
-            if auto is not None:
-                if policy() != auto:
-                    return {"ok": False, "cancelled": True}
-                if tries >= AUTO_TRIES or time.monotonic() >= deadline:
-                    return {"ok": False,
-                            "error": f"Автоподбор «{t['name']}» не уложился "
-                                     f"в лимит проверок"}
+            if auto is not None and policy() != auto:
+                return {"ok": False, "cancelled": True}
+            over = limited()
+            if over is not None:
+                return over
             current, _ = self._spares(tid)
             if current != expected:
                 return {"ok": False, "cancelled": True}
@@ -2528,6 +2569,7 @@ class Core:
             result = tests.get(name, {}).get("result")
             if result != "up":
                 tries += 1
+                last_checked = name
                 result = self._finish_test(t, name, alone=True)["result"]
             current, _ = self._spares(tid)
             if (cancelled() or current != expected
@@ -2538,6 +2580,11 @@ class Core:
                 applied = (take(current, name, auto=auto) if auto is not None
                            else take(current, name))
                 if applied["ok"] or not applied.get("retry"):
+                    if applied["ok"]:
+                        with self._cmd_lock:
+                            self._spares_next = {
+                                k: v for k, v in self._spares_next.items()
+                                if k != tid}
                     return applied
             current, _ = self._spares(tid)
             if current == {**expected, "active": name}:
@@ -2663,27 +2710,25 @@ class Core:
             proto = t.get("proto", "wg")
             stamp = self._conf_stamp(t["id"], name, proto)
             was = t.get("active") or ""
-            if auto is None:
-                r = self._set_active(name, tunnel=t["id"])
-            else:
-                r = {"ok": False, "cancelled": True}
-                try:
-                    with tunnels.LOCK, subscriptions.LOCK:
-                        data = tunnels.load()
+            r = {"ok": False, "cancelled": True}
+            try:
+                with tunnels.LOCK, subscriptions.LOCK:
+                    data = tunnels.load()
+                    nt = tunnels.find(data, t["id"])
+                    fresh = {}
+                    if auto is not None and nt is not None:
                         sub_data = subscriptions.load()
-                        nt = tunnels.find(data, t["id"])
-                        fresh = ({p["id"]: p["fingerprint"]
-                                  for p in self._auto_profiles(nt, sub_data)}
-                                 if nt is not None else {})
-                        if (nt is not None
-                                and (nt.get("active") or "") == (t.get("active") or "")
-                                and fresh == auto and name in fresh
-                                and name in tunnels.list_confs(nt["id"], proto)):
-                            nt["active"] = name
-                            tunnels.save(data)
-                            r = {"ok": True, "tunnel": nt["id"], "active": name}
-                except (OSError, ValueError):
-                    r = {"ok": False, "cancelled": True}
+                        fresh = {p["id"]: p["fingerprint"]
+                                 for p in self._auto_profiles(nt, sub_data)}
+                    if (nt is not None
+                            and (nt.get("active") or "") == (t.get("active") or "")
+                            and (auto is None or (fresh == auto and name in fresh))
+                            and name in tunnels.list_confs(nt["id"], proto)):
+                        nt["active"] = name
+                        tunnels.save(data)
+                        r = {"ok": True, "tunnel": nt["id"], "active": name}
+            except (OSError, ValueError):
+                r = {"ok": False, "cancelled": True}
             if not r["ok"]:
                 if r.get("cancelled"):
                     return r
