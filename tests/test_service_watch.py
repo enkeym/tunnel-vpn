@@ -2658,7 +2658,7 @@ def test_отвергнутая_правка_на_лету_полный_пере
     _reload(monkeypatch, core, lambda: None)
     monkeypatch.setattr(core.tunnel, "live_plan", lambda: "plan", raising=False)
 
-    assert core._apply(ask=True) == {"ok": True, "applied": "full"}
+    assert core._apply() == {"ok": True, "applied": "full"}
 
     assert core.tunnel.starts == 1
 
@@ -2675,29 +2675,6 @@ def test_полный_перезапуск_правки_при_нерабоче�
 
     assert core.tunnel.starts == 1
     assert core.tunnel.out_now() == buildconfig.DIRECT_TAG
-
-
-def test_отложенная_правка_в_статусе_до_перезапуска(monkeypatch):
-    """«Позже» в askFull: правила на диске, но не действуют — окно должно это видеть.
-    Любая остановка её снимает: следующее включение соберёт всё с диска."""
-    core = _core(monkeypatch)
-    _reload(monkeypatch, core, None)
-
-    core._apply(ask=True)
-    assert core._status()["pending_apply"] is True
-
-    assert core._apply()["applied"] == "full"
-    assert core._status()["pending_apply"] is False
-
-
-def test_отложенная_правка_снимается_выключением(monkeypatch):
-    core = _core(monkeypatch)
-    _reload(monkeypatch, core, None)
-    core._apply(ask=True)
-
-    core._do_stop()
-
-    assert core._status()["pending_apply"] is False
 
 
 def test_сменился_основной_конфиг_полный_перезапуск(monkeypatch):
@@ -2719,31 +2696,20 @@ def test_удалён_последний_конфиг_на_живом_vpn_вык
     monkeypatch.setattr(core, "_any_conf", lambda enabled_only=False: False)
     human = core._human
 
-    reply = core._apply(ask=True)
+    reply = core._apply()
 
     assert reply == {"ok": True, "applied": "off", "empty": True}
     assert core.tunnel.uplink is None and core.tunnel.starts == 0 and seen == []
-    assert core.last_error == "" and core._status()["pending_apply"] is False
+    assert core.last_error == ""
     # Круг сторожа, начатый до правки, не поднимает VPN обратно.
     assert core._human > human
 
 
-def test_полный_перезапуск_с_ask_только_спрашивает(monkeypatch):
-    """Окно спрашивает человека до падения tun: служба ничего не трогает."""
-    core = _core(monkeypatch)
-    seen = _reload(monkeypatch, core, None)
-
-    assert core._apply(ask=True) == {"ok": True, "applied": "ask"}
-
-    assert seen == [] and core.tunnel.starts == 0 and core.tunnel.uplink == OFFICE
-    assert not _said(core, "сменилось то, что держит основной процесс")
-
-
-def test_правка_на_лету_с_ask_не_спрашивает(monkeypatch):
+def test_правка_на_лету_перезапускает_боковой(monkeypatch):
     core = _core(monkeypatch)
     _reload(monkeypatch, core, [(core.tunnel.home, "")])
 
-    assert core._apply(ask=True) == {"ok": True, "applied": "sides", "restarted": ["home"]}
+    assert core._apply() == {"ok": True, "applied": "sides", "restarted": ["home"]}
 
 
 def test_правка_посреди_круга_сторожа_перезапуск_не_делает(monkeypatch):

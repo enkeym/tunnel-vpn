@@ -24,7 +24,7 @@ paths:
   (`ACTS`: `tunnel_rules`, `showTab('log')`, `focusCard(id)` — из шага карточек). Туннель без конфига
   проблемы не даёт: карточка пишет «Нет конфига», без всех — `missing` в `headOf`.
   Кнопки: `start`/`stop`/`restart` + `PENDING` (`pend`, сброс — обработчик в `ON_FAILED` из `failed` в
-  `core.js`; там же сброс `WANT` карточек); `askFull` зовёт `pend('restart')`. Кнопка VPN `#btn-toggle` — с подписью
+  `core.js`; там же сброс `WANT` карточек). Кнопка VPN `#btn-toggle` — с подписью
   «Включить / Выключить»; её ореол и его дыхание в `app.css` общие с `.power` карточки (ровный — `::after`,
   у VPN цвета `--st` из `#top`; дыхание — `::before`, класс `working`). После замеченного
   подъёма VPN, пока не ответил основной (без работающего основного — любой включённый; `m.settling`, `model.js`; не дольше `PENDING_MS` из `topbar.js`), дышат обе — `paintButtons`

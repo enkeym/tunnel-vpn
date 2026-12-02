@@ -2183,7 +2183,6 @@ def test_выключение_последнего_туннеля_с_конфи�
     tunnels.save(data)
     assert core._set_enabled("home", False)["ok"]
     core.tunnel = types.SimpleNamespace(uplink=(18, "192.0.2.1"))
-    core.pending_apply = True
     core._human = 0
     stopped = []
     core._stop_locked = lambda: stopped.append(True)

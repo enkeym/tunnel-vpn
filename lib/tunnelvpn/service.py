@@ -373,10 +373,6 @@ class Core:
         self._amnezia_jobs = {}
         self._amnezia_ask = {}
 
-    # Правка записана, а на лету не применена: человек ответил «Позже» на
-    # «Переподключить?» (applied "ask"). Снимает любая остановка: включение
-    # соберёт всё с диска. Статус — pending_apply.
-    pending_apply = False
     # Сколько ещё попыток поднять туннель после неудачного переподключения.
     # Команда человека (start/stop) их отменяет: он уже решил сам.
     _retry_left = 0
@@ -598,7 +594,7 @@ class Core:
         if op == "stop":
             return self._do_stop()
         if op == "apply":
-            return self._apply(bool(payload.get("ask")))
+            return self._apply()
         if op == "set-profile":
             return self._set_profile(payload.get("profile", ""))
         if op == "set-active":
@@ -758,7 +754,6 @@ class Core:
         # сеть встаёт позже службы. Не busy — тот запер бы сторож и кнопки, а
         # «Выключить» в это время обязано работать.
         st["retrying"] = bool(self._retry_left) and not st["up"]
-        st["pending_apply"] = self.pending_apply
         st["autostart"] = self.autostart_enabled()
         data = self._tunnels()
         # Туннели без списков правил: в них рабочая сеть, а статус читает
@@ -818,8 +813,7 @@ class Core:
         if (st["up"] and main and in_use[main["id"]]
                 and main["id"] != self.tunnel.main_id):
             st.update(out="", exit_state="unknown", exit_is_peer=False)
-            if not self.pending_apply:
-                next(t for t in st["tunnels"] if t["id"] == main["id"])["checking"] = True
+            next(t for t in st["tunnels"] if t["id"] == main["id"])["checking"] = True
         main_st = next((t for t in st["tunnels"]
                         if t["id"] == (main or {}).get("id")), None)
         st["link"] = {"kind": self._link(st, main_st), "gen": st["route_gen"]}
@@ -1631,31 +1625,29 @@ class Core:
         self._log_promoted(up)
         return ""
 
-    def _apply(self, ask=False):
+    def _apply(self):
         """Правка конфигов — на живой VPN (решение #14): боковые со сменившимся
         конфигом, вкл/выкл туннеля, списки и смена основного — на лету
         (Tunnel.reload_sides), tun и интернет не падают. Сменилось то, что держит
-        основной процесс, — выключение и включение; с ask вместо него ответ
-        applied "ask": окно спрашивает человека и повторяет без ask, правка
-        уже записана. Выключенный VPN не включаем: правка подхватится на
-        включении. Идущую операцию ждёт (APPLY_WAIT): правка уже на диске, и
-        после неё собирается заново — подряд несколько правок не теряются.
-        Полный перезапуск — под тем же замком: иначе вторая правка между stop и
-        start видела выключенный VPN («off»), а start сторожа или человека — отказ."""
+        основной процесс, — выключение и включение тут же. Выключенный VPN не
+        включаем: правка подхватится на включении. Идущую операцию ждёт
+        (APPLY_WAIT): правка уже на диске, и после неё собирается заново — подряд
+        несколько правок не теряются. Полный перезапуск — под тем же замком:
+        иначе вторая правка между stop и start видела выключенный VPN («off»), а
+        start сторожа или человека — отказ."""
         if not self.lock.acquire(timeout=APPLY_WAIT):
             return {"ok": False, "error": f"уже идёт: {self.busy or 'операция'}"}
         try:
-            return self._apply_locked(ask)
+            return self._apply_locked()
         finally:
             self.lock.release()
 
-    def _apply_locked(self, ask=False, failover=False):
+    def _apply_locked(self, failover=False):
         """Правка конфигов на поднятый VPN (_apply); замок уже взят.
         Ответ sides — когда sing-box уже принял rule-set (Tunnel._write_sets);
-        отказ — полный перезапуск тут же, без вопроса: правка уже наполовину на VPN.
+        отказ — полный перезапуск тут же: правка уже наполовину на VPN.
         Удалён последний конфиг — VPN выключается (empty): включать нечего, и это
         не сбой — окно говорит «Добавьте конфиг», а не ошибку NO_CONFS."""
-        self.pending_apply = False
         if self.tunnel.uplink is None:
             return {"ok": True, "applied": "off"}
         if not self._any_conf(enabled_only=True):
@@ -1664,9 +1656,6 @@ class Core:
             self._stop_locked()
             return {"ok": True, "applied": "off", "empty": True}
         plan = self.tunnel.live_plan()
-        if plan is None and ask:
-            self.pending_apply = True
-            return {"ok": True, "applied": "ask"}
         try:
             with tunnels.LOCK:
                 killguard.apply(tunnels.load(), winnet.tun_index(paths.TUN_IP))
@@ -1726,7 +1715,6 @@ class Core:
         try:
             self._retry_left = 0
             self._retry_only = ""
-            self.pending_apply = False
             self._spare_due = 0.0
             self._spare_cmd = 0
             self._manual_until = 0.0

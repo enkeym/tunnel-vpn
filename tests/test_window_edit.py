@@ -242,12 +242,13 @@ def test_сохранено_только_после_ответа_apply(monkeypat
     assert saved["applied"] == "sides"
 
 
-def test_отложенная_правка_сохранена_до_вопроса_о_переподключении(monkeypatch):
-    events = _save_then_apply(monkeypatch, "ask")
+def test_полная_правка_применяется_без_вопроса_о_переподключении(monkeypatch):
+    events = _save_then_apply(monkeypatch, "full")
 
     fns = [fn for fn, _ in events if fn != "op"]
-    assert fns.index("rulesSaved") < fns.index("askFull")
-    assert next(arg for fn, arg in events if fn == "rulesSaved")["applied"] == "ask"
+    assert "askFull" not in fns
+    assert ("op", "apply") in events
+    assert next(arg for fn, arg in events if fn == "rulesSaved")["applied"] == "full"
 
 
 def test_отказ_службы_показан_в_листе_и_ничего_не_применяется(monkeypatch):
