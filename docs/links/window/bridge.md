@@ -81,10 +81,8 @@ paths:
 - Правки туннелей → `lib/tunnelvpn/window.py:_apply`: op `apply` (`lib/tunnelvpn/service.py:_apply`) — служба
   сама решает, перезапускать процесс туннеля или всё, выключенный не включает; затем
   `refresh(full=True)`. Окно само `stop`/`start` не шлёт — иначе интернет падал бы на каждую правку.
-  С `ask: true`: «всё» служба не делает, а отвечает `applied: "ask"` → `askFull()` (лист поверх любого
-  открытого, в т. ч. «Туннелирования») → `send('apply_full')` + `PENDING` restart, как у «Перезапустить».
-  `remove-config`/`remove-profile` отвечают `main`; удаление не из активного основного окно шлёт с
-  `ask: false` — reconnect без вопроса, `askFull` и `PENDING` restart тогда не бывает.
+  Сменилось то, что держит основной процесс, — служба тут же перезапускает VPN, без вопроса.
+  `remove-config`/`remove-profile` отвечают `main`, но окно его больше не читает: reconnect всегда сразу.
   `roleOf(t, m)` в `lib/tunnelvpn/ui/js/cards.js` — «остальное → «основной»/напрямую» по тем же
   `main`/`direct` из `lib/tunnelvpn/ui/js/model.js:model`, что заголовок.
 - Импорт ссылок: `lib/tunnelvpn/service.py:_preview` возвращает `profiles, invalid, duplicates`,

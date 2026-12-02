@@ -88,26 +88,23 @@ paths:
   Ответы `add-config`/`remove-config` без `profiles`/`corp`.
 - `apply` (USER_OPS) ↔ `lib/tunnelvpn/window.py:_apply`, `lib/tunnelvpn/cli.py:_apply`
   → `lib/tunnelvpn/service.py:_apply`:
-  ответ `{ok, applied: off|sides|full|ask, restarted?: [id], empty?, error?}`; `empty` — живой VPN, а `.conf` ни у одного
-  туннеля (`_any_conf` в `_apply_locked`, до `live_plan` и `ask`): `_stop_locked`, `{ok: True, applied: off, empty: True}`
-  — не `NO_CONFS` отказом `_start_locked` (окно `_guard` показало бы ошибку) и не «Переподключить?»;
+  ответ `{ok, applied: off|sides|full, restarted?: [id], empty?, error?}`; `empty` — живой VPN, а `.conf` ни у одного
+  туннеля (`_any_conf` в `_apply_locked`, до `live_plan`): `_stop_locked`, `{ok: True, applied: off, empty: True}`
+  — не `NO_CONFS` отказом `_start_locked` (окно `_guard` показало бы ошибку);
   CLI `_apply` печатает «конфигов не осталось», мок `ui/dev/mock-api.js:emptied` гасит `st.up`. `sides` — уже после того, как sing-box
-  принял rule-set (`Tunnel._write_sets`), `ask` ставит `Core.pending_apply` (статус `pending_apply`, снимает
-  следующий `apply` и `_stop_locked`). `lib/tunnelvpn/window.py:_save_rules` шлёт `rulesSaved` с `applied` (у
+  принял rule-set (`Tunnel._write_sets`). `lib/tunnelvpn/window.py:_save_rules` шлёт `rulesSaved` с `applied` (у
   отказа — `failed`, у выключенного туннеля — `off`: `apply` не зовётся, правка берётся при включении) только
-  по ответу `apply` и до `askFull` — тост «Сохранено» в `ui/js/rules.js`. Занятый `lock` ждёт до `APPLY_WAIT`, а не
+  по ответу `apply` — тост «Сохранено» в `ui/js/rules.js`. Занятый `lock` ждёт до `APPLY_WAIT`, а не
   отвечает «уже идёт»: правка уже на диске (`set-enabled` пишет без замка). Канал — поток на клиента
   (`ipc.Server._serve_one`), статус ожидание не держит. Под `lock` без `busy` — трей не сереет, а
   `_watch_once` пропускает круг по `lock.locked()`; `_human += 1` гасит начатый круг (`_mind_sides` выходит).
   `sides` — `lib/tunnelvpn/tunnel.py:reload_sides` (перезапуск боковых со сменившейся меткой `Side.source`),
   затем `_forget_side` (таймауты и пауза по туннелю); `None` от неё → `_stop_locked` + `_start_locked` под тем
   же `lock` (между ними никто не вклинится: ни вторая правка с «off», ни start с отказом). Отказ sing-box
-  перечитать rule-set — тоже `None` от `reload_sides`, полный перезапуск без вопроса и с `ask`. CLI `use`/
+  перечитать rule-set — тоже `None` от `reload_sides`, полный перезапуск сразу. CLI `use`/
   `profile` шлёт `apply` после удачного `set-active`/`set-profile` и печатает по `applied`; отказ `apply` — код 1.
-  `{ask: true}` шлёт только окно (`lib/tunnelvpn/window.py:_apply`): `lib/tunnelvpn/tunnel.py:live_plan` `None` →
-  ответ `applied: "ask"` без перезапуска → `js('askFull')` в `lib/tunnelvpn/ui/js/sheets.js` → «Переподключить» шлёт
-  `send('apply_full')` → `apply` без `ask`. План из `live_plan` уходит в `reload_sides(plan)` — сборка одна.
-  CLI шлёт без `ask`: полный перезапуск у него без вопроса; трей `apply` не шлёт. Новый `applied` — CLI `_apply` его не печатает.
+  План из `live_plan` уходит в `reload_sides(plan)` — сборка одна. Трей `apply` не шлёт.
+  Новый `applied` — CLI `_apply` его не печатает.
 - `start` без единого `.conf` (`lib/tunnelvpn/service.py:_any_conf` в `_start_locked`) — `{ok: False, error: NO_CONFS}`
   без `last_error` и повторов: его шлют сами `lib/tunnelvpn/tray.py:_bring_up` и автоподключение службы на свежей
   установке. Заголовок «Добавьте конфиг» рисует `lib/tunnelvpn/ui/js/model.js` (`missing` по `hasConf`), значок

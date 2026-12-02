@@ -158,7 +158,7 @@ def _service_installed():
 
 QUEUED_OPS = frozenset({
     "start", "stop", "restart", "start_only", "use_config", "set_enabled",
-    "apply_full", "del_config", "del_configs", "del_tunnel", "move_config",
+    "del_config", "del_configs", "del_tunnel", "move_config",
     "set_autostart", "log_level", "kill_switch", "show_config", "place_config",
     "tunnel_rules", "save_rules", "logs",
 })
@@ -319,25 +319,19 @@ class Api:
                 return None
             self._guard(reply)
             self._apply()
-        elif name == "apply_full":
-            # Подтверждённый в askFull полный перезапуск: правка уже записана.
-            try:
-                self._guard(ipc.call("apply"))
-            finally:
-                self.refresh(full=True)
         elif name == "del_config":
             reply = self._admin_call("remove-config", tunnel=arg["tunnel"],
                                      name=arg["name"],
                                      drop_tunnel=bool(arg.get("drop_tunnel")))
             self._guard(reply)
             self.js("closeSheet")
-            self._apply(ask=reply.get("main", True))
+            self._apply()
         elif name == "del_configs":
             reply = self._admin_call("remove-configs", tunnel=arg["tunnel"],
                                      drop_tunnel=bool(arg.get("drop_tunnel")))
             self._guard(reply)
             self.js("closeSheet")
-            self._apply(ask=reply.get("main", True))
+            self._apply()
         elif name == "del_tunnel":
             self._guard(self._admin_call("remove-tunnel", tunnel=arg))
             self._apply()
@@ -526,24 +520,20 @@ class Api:
         if not reply.get("ok"):
             raise RuntimeError(reply.get("error") or "служба отказала")
 
-    def _apply(self, saved=None, ask=True):
+    def _apply(self, saved=None):
         """Правка туннелей — на живой VPN через службу (решение #14): она
-        перезапускает только процесс туннеля со сменившимся конфигом. Сменилось
-        то, что держит основной процесс, — служба не перезапускает сама (ask),
-        а страница спрашивает человека (askFull): сеть упадёт для всех приложений.
-        ask=False — правка принимается молча, полный reconnect сразу: затронуто
-        не активное основное, спрашивать не о ком.
-        Выключенный не включает. saved(ответ) — что сказать странице до
-        askFull: «Сохранено» листа правил — только когда правка уже на VPN или отложена."""
+        перезапускает только процесс туннеля со сменившимся конфигом, а если
+        сменилось то, что держит основной процесс, — сразу перезапускает VPN
+        целиком, без вопроса.
+        Выключенный не включает. saved(ответ) — что сказать странице:
+        «Сохранено» листа правил — только когда правка уже на VPN или отложена."""
         try:
             try:
-                reply = ipc.call("apply", ask=ask)
+                reply = ipc.call("apply")
             except ipc.NotRunning:
                 reply = {"ok": True, "applied": "off"}
             if saved is not None:
                 saved(reply)
-            if reply.get("applied") == "ask":
-                self.js("askFull")
             self._guard(reply)
         finally:
             self.refresh(full=True)
@@ -1090,8 +1080,7 @@ class Api:
             return reply
         try:
             if apply:
-                self._apply(ask=reply.get("main", True)
-                            if op == "remove-profile" else True)
+                self._apply()
             else:
                 self.refresh(full=True)
         except Exception as exc:                       # noqa: BLE001

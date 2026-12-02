@@ -240,10 +240,10 @@ def test_вкл_выкл_туннеля_без_прав_и_сразу_на_жи�
 
     api.send("set_enabled", {"tunnel": "work", "on": False})
 
-    # set-enabled в USER_OPS, как stop; флаг на живой VPN переносит apply — с ask:
-    # полный перезапуск сам не делается.
+    # set-enabled в USER_OPS, как stop; флаг на живой VPN переносит apply —
+    # при необходимости с полным перезапуском.
     assert calls[:2] == [("set-enabled", {"tunnel": "work", "on": False, "replace": False}),
-                         ("apply", {"ask": True})]
+                         ("apply", {})]
     assert admin == []
     assert "failed" not in [fn for fn, _ in shown]
 
@@ -334,21 +334,17 @@ def test_перезагруженная_страница_считает_нажа
     assert sets == [False, True]
 
 
-def test_полный_перезапуск_спрашивает_а_после_да_идёт_без_ask(monkeypatch):
+def test_полный_перезапуск_идёт_сразу_без_вопроса(monkeypatch):
     api, _, shown = _api(monkeypatch, [])
     calls = []
-
-    def call(op, **kw):
-        calls.append((op, kw))
-        return {"ok": True, "applied": "ask"} if kw.get("ask") else {"ok": True, "status": {}}
-    monkeypatch.setattr(ipc, "call", call)
+    monkeypatch.setattr(ipc, "call", lambda op, **kw: calls.append((op, kw)) or
+                        {"ok": True, "applied": "full"})
 
     api.send("use_config", {"tunnel": "home", "name": "de-2"})
-    assert ("askFull", None) in shown
-    assert "failed" not in [fn for fn, _ in shown]
 
-    api.send("apply_full")
     assert ("apply", {}) in calls
+    assert "askFull" not in [fn for fn, _ in shown]
+    assert "failed" not in [fn for fn, _ in shown]
 
 
 def test_отказ_вкл_выкл_виден_и_не_применяет(monkeypatch):
@@ -754,24 +750,18 @@ def test_удаление_не_из_активного_основного_при
 
     api.send("del_config", {"tunnel": "work", "name": "office"})
 
-    assert ("apply", {"ask": False}) in calls
+    assert ("apply", {}) in calls
     assert "askFull" not in [fn for fn, _ in shown]
 
 
-def test_удаление_из_активного_основного_спрашивает_как_раньше(monkeypatch):
+def test_удаление_из_активного_основного_применяется_без_вопроса(monkeypatch):
     api, _, shown = _api(monkeypatch, [{"ok": True, "main": True}])
-    calls = []
-
-    def call(op, **kw):
-        calls.append((op, kw))
-        return ({"ok": True, "applied": "ask"} if kw.get("ask")
-                else {"ok": True, "status": {}})
-    monkeypatch.setattr(ipc, "call", call)
+    calls = _ipc_calls(monkeypatch)
 
     api.send("del_config", {"tunnel": "home", "name": "nl-1"})
 
-    assert ("apply", {"ask": True}) in calls
-    assert ("askFull", None) in shown
+    assert ("apply", {}) in calls
+    assert "askFull" not in [fn for fn, _ in shown]
 
 
 def test_удаление_всех_конфигов_разом(monkeypatch):
@@ -782,7 +772,7 @@ def test_удаление_всех_конфигов_разом(monkeypatch):
 
     assert admin == [("remove-configs", {"tunnel": "work", "drop_tunnel": True})]
     assert ("closeSheet", None) in shown
-    assert ("apply", {"ask": False}) in calls
+    assert ("apply", {}) in calls
 
 
 def test_удаление_профиля_не_из_активного_основного_без_вопроса(monkeypatch):
@@ -793,4 +783,4 @@ def test_удаление_профиля_не_из_активного_основ
 
     assert admin == [("remove-profile", {"id": "p2", "tunnel": "t1",
                                          "drop_tunnel": False})]
-    assert ("apply", {"ask": False}) in calls
+    assert ("apply", {}) in calls

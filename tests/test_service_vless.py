@@ -66,7 +66,6 @@ def _core():
     core.busy = ""
     core.last_error = ""
     core._retry_left = 0
-    core.pending_apply = False
     core.tunnel = types.SimpleNamespace(main_id=None)
     return core
 
