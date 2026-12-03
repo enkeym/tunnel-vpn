@@ -25,6 +25,20 @@ paths:
   `tunnel.start` не готовит; `SB_CORP_*`, `SB_STACK` — по-прежнему переменные окружения службы.
 - `log_level` из `tunnels.json` → `"log"` конфига sing-box. Уровень выше `info` глушит строки, которые
   читает `lib/tunnelvpn/service.py:_read_log` (`DEAD_RE`, статистика адресов).
+- `net_mode` из `tunnels.json` (`tun` по умолчанию): `assemble` собирает либо прежний `tun-in` со
+  `strict_route`, `route_exclude_address` пиров и `PEER_DNS_IN`, либо один `mixed` на `127.0.0.1`
+  (`buildconfig.PROXY_IN`, порт — `buildconfig.proxy_port` из `state\run\proxy.json`, иначе свободный).
+  В proxy-режиме нет правил `PEER_DNS_IN`/`hijack-dns`, маршрутов к пирам, NRPT и kill-switch; системный
+  прокси и его снятие — `lib/tunnelvpn/sysproxy.py` (см. `lib/tunnelvpn/tunnel.py:start/stop`).
+- Публичный DNS — `buildconfig.dns_section` с `buildconfig.public_dns_type()`: `https` (DoH, `detour` в
+  `OUT_TAG`) пока нет `state\run\dns-fallback`, иначе `tcp` 53. Отметку ставит
+  `lib/tunnelvpn/service.py:_dns_fallback` после двух подтверждённых отказов DNS при живом выходе и
+  пересобирает конфиг полным перезапуском; `_reset_dns_fallback` возвращает DoH при смене сети и ручном
+  включении. `dns.final` и `route.default_domain_resolver` остаются `PUBLIC_DNS_TAG`. Читатели отметки —
+  `service._dns_fallback`, `service._watch_once`, `buildconfig.public_dns_type`. Имя DNS-пробы
+  (`buildconfig.DNS_PROBE_NAME`) в TUN-режиме спрашивается через `PUBLIC_DNS_TAG` с `disable_cache`:
+  иначе кэш sing-box скрывал бы отказ DoH. Правило пробы стоит до пользовательских DNS-правил: имя
+  пробы всегда резолвится публичным DNS.
 - Проверка туннелей без `CORP_PROBE`: домен проверки — `lib/tunnelvpn/probe.py:_probe_host` (первый include
   туннеля «по списку» без `/` и `*.`). План — `Prober.check_plan` (`tunnels.json` + `side_ids`/`tunnel_dns`
   собранного `config.json`) → `probe_slow` (часть — `_list_part`: `_slow_dns` при DNS у туннеля, иначе

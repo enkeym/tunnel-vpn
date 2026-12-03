@@ -85,6 +85,8 @@ UI_DIR = (os.path.join(BUNDLE, "tunnelvpn", "ui") if getattr(sys, "frozen", Fals
           else os.path.join(BASE, "lib", "tunnelvpn", "ui"))
 
 CONFIG_JSON = os.path.join(RUN, "config.json")
+PROXY_JSON = os.path.join(RUN, "proxy.json")
+DNS_FALLBACK = os.path.join(RUN, "dns-fallback")
 STATUS_JSON = os.path.join(STATE, "status.json")
 PROFILE_FILE = os.path.join(STATE, "profile")
 REAL_IP_FILE = os.path.join(STATE, "real-ip")

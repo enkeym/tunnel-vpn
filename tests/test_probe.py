@@ -13,7 +13,7 @@ import urllib.request
 
 import pytest
 
-from tunnelvpn import probe
+from tunnelvpn import buildconfig, probe
 
 
 def _wait(cond, timeout=2.0):
@@ -309,7 +309,7 @@ def test_основной_проверен_раньше_молчащего_ра�
 
 def _exit_services(monkeypatch, answers):
     """Сервисы адреса выхода без сети: url → (через сколько, ответ)."""
-    def get(url, _timeout):
+    def get(url, _timeout, proxy=""):
         wait, text = answers.get(url, (0.0, ""))
         time.sleep(wait)
         return text
@@ -798,7 +798,8 @@ def test_dns_через_туннель_молчит_после_провалов(
 
 def test_ответ_dns_снимает_молчание(monkeypatch):
     p = probe.Prober()
-    monkeypatch.setattr(probe.winnet, "dns_ask_via", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(probe.winnet, "dns_ask_via",
+                        lambda *a, **k: (True, "93.184.216.34"))
     monkeypatch.setattr(probe, "time", types.SimpleNamespace(
         monotonic=lambda: 100.0 + probe.TUN_DNS_GAP + 1))
     p._dns_ok = 100.0
@@ -810,6 +811,31 @@ def test_ответ_dns_снимает_молчание(monkeypatch):
     assert not p._dns_said
 
 
+def test_dns_через_туннель_спрашивает_существующее_имя(monkeypatch):
+    p = probe.Prober()
+    asked = []
+
+    def ask(name, *_args, **_kw):
+        asked.append(name)
+        return True, "93.184.216.34"
+
+    monkeypatch.setattr(probe.winnet, "dns_ask_via", ask)
+
+    p._dns_ask(p.route_gen())
+
+    assert asked == [buildconfig.DNS_PROBE_NAME]
+    assert p.tun_dns_fails() == 0
+
+
+def test_ответ_dns_без_a_записи_это_отказ(monkeypatch):
+    p = probe.Prober()
+    monkeypatch.setattr(probe.winnet, "dns_ask_via", lambda *a, **k: (True, ""))
+
+    p._dns_ask(p.route_gen())
+
+    assert p.tun_dns_fails() == 1
+
+
 def test_отказы_dns_считаются_подряд_и_сбрасываются(monkeypatch):
     p = probe.Prober()
     monkeypatch.setattr(probe.winnet, "dns_ask_via", lambda *a, **k: (False, ""))
@@ -817,7 +843,8 @@ def test_отказы_dns_считаются_подряд_и_сбрасываю�
     p._dns_ask(p.route_gen())
     assert p.tun_dns_fails() == 2
 
-    monkeypatch.setattr(probe.winnet, "dns_ask_via", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(probe.winnet, "dns_ask_via",
+                        lambda *a, **k: (True, "93.184.216.34"))
     p._dns_ask(p.route_gen())
     assert p.tun_dns_fails() == 0
 
@@ -951,3 +978,140 @@ def test_remeasure_заново_отсчитывает_молчание_dns():
     p.remeasure()
 
     assert not p.tun_dns_dead()
+
+
+@pytest.mark.parametrize("st, up", [
+    ({"tun": 45, "r_low": True}, True),
+    ({"tun": 45, "r_low": False}, False),
+    ({"net_mode": "proxy", "proxy_open": True, "tun": None}, True),
+    ({"net_mode": "proxy", "proxy_open": False}, False),
+    ({"net_mode": "proxy"}, False),
+])
+def test_формула_up_по_режиму(st, up):
+    assert probe.is_up(st) is up
+
+
+def _proxy_fast(monkeypatch, open_, port=1090):
+    monkeypatch.setattr(probe.Prober, "_net_mode", staticmethod(lambda: "proxy"))
+    monkeypatch.setattr(probe.Prober, "current_profile", staticmethod(lambda: ""))
+    monkeypatch.setattr(probe, "winnet", types.SimpleNamespace(
+        default_route=lambda: (18, "192.168.0.1"), pids_of=lambda _exe: [42],
+        v6_blocked=lambda: True))
+    return types.SimpleNamespace(port=lambda: port, port_open=lambda _p: open_,
+                                 applied=lambda: True)
+
+
+def test_в_proxy_режиме_поднят_пока_открыт_вход(monkeypatch):
+    monkeypatch.setattr(probe, "sysproxy", _proxy_fast(monkeypatch, True))
+    p = probe.Prober()
+
+    p.probe_fast()
+
+    s = p.snapshot()
+    assert s["net_mode"] == "proxy"
+    assert s["proxy"] == "127.0.0.1:1090"
+    assert s["proxy_open"] is True
+    assert not s["r_low"] and s["tun"] is None
+    assert probe.is_up(s)
+
+
+def test_в_proxy_режиме_закрытый_вход_не_поднят(monkeypatch):
+    monkeypatch.setattr(probe, "sysproxy", _proxy_fast(monkeypatch, False))
+    p = probe.Prober()
+
+    p.probe_fast()
+
+    assert probe.is_up(p.snapshot()) is False
+
+
+def test_порт_прокси_спрашивается_не_каждый_круг(monkeypatch):
+    calls = []
+    fake = _proxy_fast(monkeypatch, True)
+    fake.port_open = lambda port: calls.append(port) or True
+    monkeypatch.setattr(probe, "sysproxy", fake)
+    p = probe.Prober()
+
+    p.probe_fast()
+    p.probe_fast()
+
+    assert calls == [1090]
+    assert p.snapshot()["proxy_open"] is True
+
+
+def test_неудачная_проверка_порта_не_кэшируется(monkeypatch):
+    calls = []
+    answers = [False, True]
+
+    def port_open(port):
+        calls.append(port)
+        return answers.pop(0)
+
+    fake = _proxy_fast(monkeypatch, True)
+    fake.port_open = port_open
+    monkeypatch.setattr(probe, "sysproxy", fake)
+    p = probe.Prober()
+
+    assert p._proxy_alive() == (1090, False)
+    assert p._proxy_alive() == (1090, True)
+
+    assert calls == [1090, 1090]
+
+
+def test_прокси_другого_пользователя_не_поднят(monkeypatch):
+    fake = _proxy_fast(monkeypatch, True)
+    fake.applied = lambda: False
+    monkeypatch.setattr(probe, "sysproxy", fake)
+    p = probe.Prober()
+
+    p.probe_fast()
+
+    assert probe.is_up(p.snapshot()) is False
+
+
+def test_в_proxy_днс_туннеля_не_спрашивается(monkeypatch):
+    asked = []
+    monkeypatch.setattr(probe, "FAST_EVERY", 0.01)
+    monkeypatch.setattr(probe.Prober, "probe_fast",
+                        lambda self: self.set(net_mode="proxy", proxy_open=True))
+    monkeypatch.setattr(probe.Prober, "write_status", lambda self: None)
+    monkeypatch.setattr(probe.Prober, "_tun_dns", lambda self: asked.append(1))
+    p = probe.Prober()
+    loop = threading.Thread(target=p.run, daemon=True)
+    loop.start()
+
+    assert _wait(lambda: p.snapshot().get("net_mode") == "proxy")
+    p.stop()
+    loop.join(2)
+
+    assert asked == []
+
+
+def test_адрес_выхода_в_proxy_спрашивается_через_mixed(monkeypatch):
+    seen = []
+
+    def get(url, timeout, proxy=""):
+        seen.append(proxy)
+        return ""
+
+    p = probe.Prober()
+    monkeypatch.setattr(p, "_get", get)
+    p.set(net_mode="proxy", proxy="127.0.0.1:1090")
+
+    p._exit_info()
+
+    assert seen and set(seen) == {"127.0.0.1:1090"}
+
+
+def test_status_пишет_режим_и_up_по_нему(monkeypatch, tmp_path):
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(probe.paths, "STATUS_JSON", str(status))
+    p = probe.Prober()
+    p.set(net_mode="proxy", proxy="127.0.0.1:1090", proxy_open=True,
+          tun=None, r_low=False)
+
+    p.write_status()
+
+    data = json.loads(status.read_text(encoding="utf-8"))
+    assert data["up"] is True
+    assert data["net_mode"] == "proxy"
+    assert data["proxy"] == "127.0.0.1:1090"

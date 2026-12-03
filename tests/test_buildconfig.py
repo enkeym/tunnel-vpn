@@ -536,7 +536,7 @@ def test_dns_туннеля_по_tcp_через_его_via():
 
     assert servers[0] == {"type": "tcp", "tag": "dns-work",
                           "server": "10.0.0.53", "detour": "via-work"}
-    assert servers[1] == {"type": "tcp", "tag": "dns", "server": "8.8.8.8",
+    assert servers[1] == {"type": "https", "tag": "dns", "server": "8.8.8.8",
                           "detour": "out"}
     assert rules[0] == {"rule_set": ["names-work"], "server": "dns-work"}
 
@@ -584,7 +584,37 @@ def test_без_доменов_rule_set_dns_пустой(build, tmp_path):
 def test_без_основного_туннеля_публичный_dns_напрямую():
     """detour на пустой direct sing-box отвергает."""
     servers, _ = buildconfig.dns_section([], None)
-    assert servers[0] == {"type": "tcp", "tag": "dns", "server": "8.8.8.8"}
+    assert servers[0] == {"type": "https", "tag": "dns", "server": "8.8.8.8"}
+
+
+def test_проба_dns_идёт_без_кэша_через_публичный_dns(build):
+    main, _ = build(THREE)
+
+    rule = next(r for r in main["dns"]["rules"]
+                if r.get("domain") == [buildconfig.DNS_PROBE_NAME])
+    assert rule == {"domain": [buildconfig.DNS_PROBE_NAME],
+                    "server": buildconfig.PUBLIC_DNS_TAG,
+                    "disable_cache": True}
+
+
+def test_в_proxy_режиме_правила_пробы_dns_нет(build, proxy_marker):
+    main, _ = build(THREE, net_mode="proxy")
+
+    assert not any(r.get("domain") == [buildconfig.DNS_PROBE_NAME]
+                   for r in main["dns"]["rules"])
+
+
+def test_отметка_отказа_doh_переводит_публичный_dns_на_tcp(monkeypatch, tmp_path):
+    marker = tmp_path / "dns-fallback"
+    monkeypatch.setattr(paths, "DNS_FALLBACK", str(marker))
+    assert buildconfig.public_dns_type() == "https"
+
+    marker.write_text("", encoding="utf-8")
+
+    assert buildconfig.public_dns_type() == "tcp"
+    servers, _ = buildconfig.dns_section([], "out", buildconfig.public_dns_type())
+    assert servers[0] == {"type": "tcp", "tag": "dns", "server": "8.8.8.8",
+                          "detour": "out"}
 
 
 # ----------------------------------------------------- сборка целиком
@@ -615,8 +645,9 @@ def build(tmp_path, monkeypatch):
     # Исключение tun берёт адреса пиров по имени отсюда, не с машины.
     monkeypatch.setattr(paths, "PEER_IPS_FILE", str(tmp_path / "peer-ips.json"))
 
-    def run(items, level="info", texts=CONFS):
-        data = tunnels.validate({"log_level": level, "tunnels": items})
+    def run(items, level="info", texts=CONFS, net_mode="tun"):
+        data = tunnels.validate({"log_level": level, "net_mode": net_mode,
+                                 "tunnels": items})
         confs = {t["id"]: _write(tmp_path, f"{t['id']}.conf", texts[t["id"]])
                  for t in data["tunnels"]}
         built = buildconfig.build(data, confs, str(tmp_path / "config.json"),
@@ -630,6 +661,38 @@ def build(tmp_path, monkeypatch):
 
 def _by_tag(items, tag):
     return next(i for i in items if i.get("tag") == tag)
+
+
+@pytest.fixture
+def proxy_marker(tmp_path, monkeypatch):
+    marker = tmp_path / "proxy.json"
+    monkeypatch.setattr(paths, "PROXY_JSON", str(marker))
+    return marker
+
+
+def test_proxy_режим_без_tun_и_с_mixed_входом(build, proxy_marker):
+    main, _ = build(THREE, net_mode="proxy")
+
+    assert [ib["type"] for ib in main["inbounds"]] == ["mixed"]
+    inbound = main["inbounds"][0]
+    assert inbound["tag"] == buildconfig.PROXY_IN
+    assert inbound["listen"] == "127.0.0.1"
+    assert inbound["listen_port"] > 0
+    assert "users" not in inbound
+    assert buildconfig.peer_dns_port(main) is None
+    assert not any(rule.get("inbound") == [buildconfig.PEER_DNS_IN]
+                   for rule in main["dns"]["rules"] + main["route"]["rules"])
+    assert buildconfig.tun_excludes(main) == []
+    assert _by_tag(main["dns"]["servers"], buildconfig.PUBLIC_DNS_TAG)["type"] == "https"
+    assert main["route"]["default_domain_resolver"] == buildconfig.PUBLIC_DNS_TAG
+
+
+def test_порт_прокси_переживает_пересборку(build, proxy_marker):
+    proxy_marker.write_text('{"port": 24567}', encoding="utf-8")
+
+    main, _ = build(THREE, net_mode="proxy")
+
+    assert main["inbounds"][0]["listen_port"] == 24567
 
 
 def test_каждый_туннель_живёт_в_своём_конфиге(build):
@@ -806,10 +869,12 @@ def test_dns_только_у_туннелей_по_списку_с_dns_в_conf(b
     assert main["dns"]["servers"] == [
         {"type": "tcp", "tag": "dns-work", "server": "10.0.0.53",
          "detour": "via-work"},
-        {"type": "tcp", "tag": "dns", "server": "8.8.8.8", "detour": "out"},
+        {"type": "https", "tag": "dns", "server": "8.8.8.8", "detour": "out"},
         {"type": "dhcp", "tag": "uplink"},
     ]
     assert main["dns"]["rules"] == [{"inbound": ["peer-dns-in"], "server": "uplink",
+                                     "disable_cache": True},
+                                    {"domain": ["example.com"], "server": "dns",
                                      "disable_cache": True},
                                     {"rule_set": ["names-work"], "server": "dns-work"},
                                     {"rule_set": ["bypass-names"], "server": "uplink"}]
@@ -1692,6 +1757,8 @@ def test_vless_сборка_пишет_боковой_конфиг_без_conf(t
     monkeypatch.setattr(paths, "SUBSCRIPTIONS_JSON",
                         str(tmp_path / "conf" / "subscriptions.json"))
     monkeypatch.setattr(paths, "PEER_IPS_FILE", str(tmp_path / "peer-ips.json"))
+    monkeypatch.setattr(buildconfig, "peer_host",
+                        lambda host, *_args, **_kw: host)
     profile = subscriptions.add_profile(VLESS_LINK)
     data = tunnels.validate({"tunnels": [{
         "id": "home", "name": "Home", "mode": "all", "proto": "vless",

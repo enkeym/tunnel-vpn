@@ -688,7 +688,7 @@ def corp_diagnostics(ep):
         ep["mtu"] = as_int(os.environ["SB_CORP_MTU"], ep["tag"], "SB_CORP_MTU")
 
 
-def dns_section(by_tunnel, public_detour):
+def dns_section(by_tunnel, public_detour, public_type="https"):
     """Серверы и правила DNS: домены туннеля — в его DNS, «не пускать»
     основного — в DNS сети, остальное — 8.8.8.8.
 
@@ -710,7 +710,7 @@ def dns_section(by_tunnel, public_detour):
     # переключатель OUT_TAG уводит в direct и его. Иначе без основного не
     # резолвилось бы ни одно имя, и запасной выход был бы бесполезен.
     # В сам direct detour не ведём: такой sing-box отвергает.
-    public = {"type": "tcp", "tag": PUBLIC_DNS_TAG, "server": "8.8.8.8"}
+    public = {"type": public_type, "tag": PUBLIC_DNS_TAG, "server": "8.8.8.8"}
     if public_detour:
         public["detour"] = public_detour
     servers.append(public)
@@ -796,6 +796,7 @@ BLOCK_TAG = "block"
 # Выходы «мимо основного»: сторож из них пробует вернуть out на основной.
 AWAY_TAGS = (DIRECT_TAG, BLOCK_TAG)
 PUBLIC_DNS_TAG = "dns"
+DNS_PROBE_NAME = "example.com"
 # DNS сети аплинка. Без префикса dns-: tunnel_dns и NRPT приняли бы его за
 # DNS туннеля.
 UPLINK_DNS_TAG = "uplink"
@@ -803,6 +804,7 @@ UPLINK_DNS_TAG = "uplink"
 # (UPLINK_DNS_TAG). Им служба резолвит имена пиров при поднятом VPN
 # (resolve_peer, net_dns): системный DNS тогда смотрит в основной туннель.
 PEER_DNS_IN = "peer-dns-in"
+PROXY_IN = "proxy-in"
 VLESS_TAG = "vless-out"
 VLESS_DNS_TAG = "dns-bootstrap"
 
@@ -824,6 +826,19 @@ def new_link():
     return {"port": _free_port(),
             "username": secrets.token_hex(8),
             "password": secrets.token_urlsafe(24)}
+
+
+def public_dns_type():
+    """https, пока служба не отметила отказ DoH, иначе tcp."""
+    return "tcp" if os.path.exists(paths.DNS_FALLBACK) else "https"
+
+
+def proxy_port():
+    """Порт mixed-входа: прежний из state\\run\\proxy.json, иначе свободный."""
+    port = read_json(paths.PROXY_JSON).get("port")
+    if isinstance(port, int) and 0 < port < 65536:
+        return port
+    return _free_port()
 
 
 def new_api():
@@ -1237,6 +1252,7 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
     """
     # dns прошлой сборки — под своим именем: в цикле dns — DNS текущего туннеля.
     links, level, live_dns = links or {}, data["log_level"], dns or {}
+    proxy_mode = data.get("net_mode", "tun") == "proxy"
     # (туннель, разобранный .conf, endpoint). Выключенный тоже: в основном
     # конфиге у него socks, DNS и правило с пустым rule-set — включение и
     # выключение меняют файл rule-set и боковой процесс, а не основной конфиг.
@@ -1420,7 +1436,7 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
                           BLOCK_TAG if tunnels.guard_main(data)
                           else DIRECT_TAG),
                       "interrupt_exist_connections": True})
-    dns_servers, dns_rules = dns_section(dns_tunnels, OUT_TAG)
+    dns_servers, dns_rules = dns_section(dns_tunnels, OUT_TAG, public_dns_type())
 
     config = {
         "log": {"level": level, "timestamp": True},
@@ -1428,12 +1444,18 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
             "servers": dns_servers,
             # Имена пиров — только DNS сети и без кэша: кэш общий, и адрес,
             # полученный через основной туннель, вернулся бы и отсюда.
-            "rules": [{"inbound": [PEER_DNS_IN], "server": UPLINK_DNS_TAG,
-                       "disable_cache": True}, *dns_rules],
+            "rules": ([] if proxy_mode else [
+                {"inbound": [PEER_DNS_IN],
+                 "server": UPLINK_DNS_TAG,
+                 "disable_cache": True},
+                {"domain": [DNS_PROBE_NAME],
+                 "server": PUBLIC_DNS_TAG,
+                 "disable_cache": True},
+            ]) + dns_rules,
             "final": PUBLIC_DNS_TAG,
             "strategy": "ipv4_only",
         },
-        "inbounds": [{
+        "inbounds": ([{
             "type": "tun", "tag": "tun-in",
             "mtu": int(os.environ.get("SB_TUN_MTU", TUN_MTU)),
             "address": tun_address,
@@ -1448,7 +1470,10 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
         }, {
             "type": "direct", "tag": PEER_DNS_IN, "network": "udp",
             "listen": "127.0.0.1", "listen_port": peer_dns,
-        }],
+        }] if not proxy_mode else [{
+            "type": "mixed", "tag": PROXY_IN,
+            "listen": "127.0.0.1", "listen_port": proxy_port(),
+        }]),
         "outbounds": outbounds,
         "experimental": {"clash_api": {
             "external_controller": f"127.0.0.1:{api['port']}",
@@ -1456,7 +1481,8 @@ def assemble(data, confs, log=print, links=None, api=None, resolve=True,
         }},
         "route": {
             "rules": [
-                {"inbound": [PEER_DNS_IN], "action": "hijack-dns"},
+                *([] if proxy_mode else [{"inbound": [PEER_DNS_IN],
+                                     "action": "hijack-dns"}]),
                 # До sniff: на нём pre-match TCP останавливается, и отказ
                 # пришёл бы закрытием уже открытого соединения, а не RST.
                 # DNS на v6-адрес tun — мимо отказа, его перехватывает
