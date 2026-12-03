@@ -11,6 +11,11 @@ paths:
 - Переключатель «Kill-switch» (группа «Защита» в `lib/tunnelvpn/ui/js/settings.js`): `st["kill_switch"]` →
   `paintDebug`; изменение — `send('kill_switch', bool)` → `lib/tunnelvpn/window.py:_dispatch` → `set-kill-switch`
   → `killSwitchDone`; мок — `kill_switch` и сценарий `blocked` в `lib/tunnelvpn/ui/dev/mock-api.js`.
+- Переключатель «Системный прокси вместо TUN» (группа «Сеть» в `lib/tunnelvpn/ui/js/settings.js`):
+  `st["net_mode"] === 'proxy'` → `paintNet`; изменение — `send('net_mode', bool)` →
+  `lib/tunnelvpn/window.py:_dispatch` → `set-net-mode` → `_apply` (смена режима перезапускает VPN) →
+  `netModeDone`. В proxy-режиме `kill_switch` неактивен с пояснением `killProxy`, а `proxy` показывается
+  в «Сейчас подключено». Мок — `net_mode`/`proxy` и сценарий `proxy` (`net_mode` включает и выключает).
 - Журнал: `lib/tunnelvpn/window.py:_push_logs` (на `refresh(full=True)` и на `send('logs')` — его шлёт
   `lib/tunnelvpn/ui/js/log.js` раз в 2 с, пока открыта вкладка) → `renderLogs(lines)`. Форма строки — из
   `lib/tunnelvpn/service.py:_tail_log`: метка `[<имя туннеля>] ` (= `Side.title`, = `st.tunnels[].name` —

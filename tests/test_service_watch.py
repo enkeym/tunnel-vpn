@@ -30,6 +30,14 @@ def _paths_file(monkeypatch, tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def _dns_file(monkeypatch, tmp_path):
+    """Отметка отказа DoH — своя на тест: иначе TCP остался бы соседям."""
+    path = tmp_path / "dns-fallback"
+    monkeypatch.setattr(service.paths, "DNS_FALLBACK", str(path))
+    return path
+
+
 def _timeout(addr, tag="wg-home"):
     return (f"+0300 2026-10-05 09:59:57 ERROR [2478390845 15.1s] connection: open "
             f"connection to {addr} using outbound/wireguard[{tag}]: "
@@ -59,6 +67,7 @@ class _Alive:
 class _Tunnel:
     # Как у настоящего: основной — по main_id.
     main = tunnel.Tunnel.main
+    net_mode = "tun"
 
     def __init__(self, prober):
         self.prober = prober
@@ -2640,6 +2649,32 @@ def test_правка_без_смены_процессов_проверку_не
     assert not core.prober._remeasure.is_set()
 
 
+def test_смена_режима_сети_перезапускает_vpn(monkeypatch):
+    core = _core(monkeypatch)
+    data = tunnels.validate({"net_mode": "proxy", "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True}]})
+    monkeypatch.setattr(service.tunnels, "load", lambda: data)
+
+    assert core._apply() == {"ok": True, "applied": "full"}
+
+    assert core.tunnel.starts == 1
+    assert _said(core, "режим сети: proxy — перезапускаю VPN")
+
+
+def test_правка_в_proxy_не_ставит_kill_switch(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    core.tunnel.net_mode = "proxy"
+    data = tunnels.validate({"net_mode": "proxy", "kill_switch": True, "tunnels": [
+        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
+         "exclude_apps": []}]})
+    monkeypatch.setattr(service.tunnels, "load", lambda: data)
+    _reload(monkeypatch, core, [])
+
+    assert core._apply() == {"ok": True, "applied": "sides", "restarted": []}
+
+    assert wfp.rules == []
+
+
 def test_ошибка_перезапуска_туннеля_в_ответе_и_журнале(monkeypatch):
     core = _core(monkeypatch)
     _reload(monkeypatch, core, [(core.tunnel.work, "«Работа»: не удалось разрешить x")])
@@ -3145,6 +3180,100 @@ def test_живой_dns_не_трогает_основной(monkeypatch):
     _rounds(core, 2)
 
     assert core.tunnel.outs == [] and core.tunnel.restarts == []
+
+
+def test_успешный_старт_сбрасывает_счётчик_мёртвого_прокси(monkeypatch):
+    core = _core(monkeypatch)
+    core._proxy_bad = 1
+
+    assert core._start_locked()["ok"] is True
+
+    assert core._proxy_bad == 0
+
+
+def test_в_proxy_режиме_открытый_вход_сторож_не_перезапускает(monkeypatch):
+    core = _core(monkeypatch)
+    core.tunnel.net_mode = "proxy"
+    core.prober.set(net_mode="proxy", proxy="127.0.0.1:1090", proxy_open=True,
+                    tun=None, r_low=False)
+
+    _rounds(core, service.PROXY_DOWN_ROUNDS * 2)
+
+    assert core.tunnel.starts == 0
+    # tun нет: маршруты к пирам не сверяются.
+    assert core.tunnel.mends == 0
+
+
+def test_в_proxy_режиме_закрытый_вход_перезапускает_после_двух_кругов(monkeypatch):
+    core = _core(monkeypatch)
+    core.tunnel.net_mode = "proxy"
+    core.prober.set(net_mode="proxy", proxy="127.0.0.1:1090", proxy_open=False,
+                    tun=None, r_low=False)
+
+    state = _rounds(core, service.PROXY_DOWN_ROUNDS - 1)
+    assert core.tunnel.starts == 0
+
+    _rounds(core, 1, state)
+
+    assert core.tunnel.starts == 1
+    assert _said(core, "прокси-вход не принимает соединения")
+
+
+def test_отказ_doh_при_живом_выходе_пересобирает_на_tcp(monkeypatch, _dns_file):
+    core = _core(monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(probe, "TUN_DNS_EVERY", 100.0)
+    monkeypatch.setattr(core.prober, "check_now", lambda **kwargs: None)
+    reconnects, flushes = [], []
+    monkeypatch.setattr(core, "_reconnect",
+                        lambda *args, **kwargs: reconnects.append(1) or 0.0)
+    monkeypatch.setattr(service.winnet, "flush_dns", lambda: flushes.append(1))
+    core.prober._dns_ok = clock[0]
+    core.prober._dns_fails = service.DNS_FAIL_HITS
+    core.prober.set(check_seq=1, check_gen=core.prober.route_gen(),
+                    check_at=clock[0], exit_ip="203.0.113.9",
+                    exit_state="tunnel")
+
+    assert not core._silent_main(core.tunnel.home, HOME_VIA)
+
+    assert _dns_file.exists()
+    assert service.buildconfig.public_dns_type() == "tcp"
+    assert reconnects == [1] and flushes == [1]
+    assert _said(core, "пересобираю DNS на TCP 53")
+
+
+def test_смена_сети_возвращает_doh(monkeypatch, _dns_file):
+    core = _core(monkeypatch)
+    _dns_file.write_text("1\n", encoding="utf-8")
+    _net(core, HOME)
+
+    state = _rounds(core, service.UPLINK_SETTLE - 1)
+    assert _dns_file.exists()
+    _rounds(core, 1, state)
+
+    assert not _dns_file.exists()
+    assert _said(core, "DNS снова через DoH")
+
+
+def test_ручное_включение_возвращает_doh(monkeypatch, _dns_file):
+    core = _core(monkeypatch)
+    core.tunnel.uplink = None
+    _dns_file.write_text("1\n", encoding="utf-8")
+
+    assert core._do_start("p") == {"ok": True}
+
+    assert not _dns_file.exists()
+    assert _said(core, "DNS снова через DoH")
+
+
+def test_включенный_туннель_отметку_doh_не_трогает(monkeypatch, _dns_file):
+    core = _core(monkeypatch)
+    _dns_file.write_text("1\n", encoding="utf-8")
+
+    assert core._do_start("p") == {"ok": True}
+
+    assert _dns_file.exists()
 
 
 def test_выключенный_туннель_выход_в_статусе_пуст(monkeypatch):

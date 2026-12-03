@@ -57,10 +57,14 @@ paths:
   обработчика (`lib/tunnelvpn/service.py:_howto` — подсети и домены туннеля только администратору и
   пользователю консоли). Читает
   `state\run\` — закрытый каталог; в ответ не должны попасть ключи, пароли socks и секрет `clash_api`.
-  `get-tunnels`, `add-tunnel`, `set-tunnel`, `remove-tunnel`, `set-log-level`, `set-kill-switch` — только
+  `get-tunnels`, `add-tunnel`, `set-tunnel`, `remove-tunnel`, `set-log-level`, `set-kill-switch`,
+  `set-net-mode` — только
   администратору и пользователю консоли; отправитель — `lib/tunnelvpn/window.py:_dispatch` (`_tunnel_rules`, `_save_rules`, `del_tunnel`,
-  `set_mode` → `set-tunnel {mode}` — и `all`, и `list` (лист «Только выбранные»); `log_level`, `kill_switch` → `set-kill-switch {on}` строго bool, без `apply`:
-  `lib/tunnelvpn/service.py:_set_kill_switch` сам переводит выход `direct` ↔ `block`), у `add-tunnel` отправителей нет. Отказ `set-tunnel`
+  `set_mode` → `set-tunnel {mode}` — и `all`, и `list` (лист «Только выбранные»); `net_mode` → `set-net-mode {mode: tun|proxy}`
+  строго из `tunnels.NET_MODES`, без `apply`: запись делает `lib/tunnelvpn/service.py:_set_net_mode`, а пересборку конфига и
+  перезапуск — следующий `apply` (окно зовёт его сразу), `lib/tunnelvpn/service.py:_apply` видит `mode != tunnel.net_mode`;
+  `log_level` → `set-log-level {level}`; `kill_switch` → `set-kill-switch {on}` строго bool, без `apply`:
+  `lib/tunnelvpn/service.py:_set_kill_switch` сам переводит выход `direct` ↔ `block`, а в proxy-режиме только помнит значение), у `add-tunnel` отправителей нет. Отказ `set-tunnel`
   (дубль записи, нет `0.0.0.0/0`, несколько конфигов или тот же файл у основного) — `error` строкой и
   `problems [{field: include|exclude, text, entry?}]`
   (`lib/tunnelvpn/service.py:_clash_of`, `_set_tunnel`; `entry` — у дублей). `check-rules` (только администратору,
@@ -91,7 +95,9 @@ paths:
   ответ `{ok, applied: off|sides|full, restarted?: [id], empty?, error?}`; `empty` — живой VPN, а `.conf` ни у одного
   туннеля (`_any_conf` в `_apply_locked`, до `live_plan`): `_stop_locked`, `{ok: True, applied: off, empty: True}`
   — не `NO_CONFS` отказом `_start_locked` (окно `_guard` показало бы ошибку);
-  CLI `_apply` печатает «конфигов не осталось», мок `ui/dev/mock-api.js:emptied` гасит `st.up`. `sides` — уже после того, как sing-box
+  CLI `_apply` печатает «конфигов не осталось», мок `ui/dev/mock-api.js:emptied` гасит `st.up`. Смена `net_mode` — тоже полный
+  перезапуск (`applied: full`) и до `live_plan`: kill-switch снимается для proxy и ставится для tun по новому режиму.
+  `sides` — уже после того, как sing-box
   принял rule-set (`Tunnel._write_sets`). `lib/tunnelvpn/window.py:_save_rules` шлёт `rulesSaved` с `applied` (у
   отказа — `failed`, у выключенного туннеля — `off`: `apply` не зовётся, правка берётся при включении) только
   по ответу `apply` — тост «Сохранено» в `ui/js/rules.js`. Занятый `lock` ждёт до `APPLY_WAIT`, а не
