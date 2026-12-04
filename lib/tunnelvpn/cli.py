@@ -131,10 +131,10 @@ def _call(op, **payload):
         sys.exit(1)
 
 
-def _apply():
+def _apply(reply=None):
     """Выбранный конфиг — сразу на живой VPN: служба перезапускает только
     процесс туннеля, у которого он сменился (решение #14)."""
-    r = _call("apply")
+    r = _call("apply") if reply is None else reply
     if not r.get("ok"):
         print(f"не вышло: {r.get('error')}")
         return 1
@@ -276,12 +276,12 @@ def main(argv=None):
         if len(argv) < 3:
             print("укажите туннель и конфиг: tunnelvpn use home nl-1")
             return 1
-        r = _call("set-active", tunnel=argv[1], name=argv[2])
+        r = _call("set-active", tunnel=argv[1], name=argv[2], apply=True)
         if not r.get("ok"):
             print(f"не вышло: {r.get('error')}")
             return 1
         print(f"→ туннель {r.get('tunnel')}: {argv[2]}")
-        return _apply()
+        return _apply(r if "applied" in r else None)
 
     if cmd in ("enable", "disable"):
         if len(argv) < 2:

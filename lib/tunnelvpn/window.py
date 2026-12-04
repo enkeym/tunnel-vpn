@@ -305,8 +305,17 @@ class Api:
                 self.refresh()
         elif name == "use_config":
             # Выбор среди лежащих конфигов — без прав, как set-profile.
-            self._guard(ipc.call("set-active", tunnel=arg["tunnel"], name=arg["name"]))
-            self._apply()
+            needs_apply = False
+            try:
+                reply = ipc.call("set-active", tunnel=arg["tunnel"], name=arg["name"],
+                                 apply=True)
+                self._guard(reply)
+                needs_apply = "applied" not in reply
+            finally:
+                if not needs_apply:
+                    self.refresh(full=True)
+            if needs_apply:
+                self._apply()
         elif name == "set_enabled":
             # Вкл/выкл туннеля, основного тоже, — без прав, как выбор конфига; на
             # живой VPN переносит тот же _apply, что и сохранение правил. Те же
@@ -660,22 +669,24 @@ class Api:
             self.jsn("checkDone", (ok, call))
 
     def _test_group(self, arg):
-        for name in arg["names"]:
-            self._test_config({"tunnel": arg["tunnel"], "name": name})
+        names = arg["names"] if "names" in arg else (arg["name"],)
+        try:
+            for name in names:
+                try:
+                    self._guard(ipc.call("test-config", tunnel=arg["tunnel"],
+                                         name=name, wait=False))
+                except Exception as exc:
+                    self.js("failed", str(exc))
+        finally:
+            self.refresh()
+            self.js("testDone", arg)
 
     def _test_config(self, arg):
         """↻ на плитке: служба сразу отмечает проверку и доканчивает её в своём
         потоке. Итог страница берёт из статуса (tunnels[].tests), поэтому окно не
         держит канал до конца замера; статус — раньше testDone, иначе мигнёт
         прошлый ответ."""
-        try:
-            self._guard(ipc.call("test-config", tunnel=arg["tunnel"],
-                                 name=arg["name"], wait=False))
-        except Exception as exc:                       # noqa: BLE001
-            self.js("failed", str(exc))
-        finally:
-            self.refresh()
-            self.js("testDone", arg)
+        self._test_group(arg)
 
     @staticmethod
     def _howto():

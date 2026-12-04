@@ -345,6 +345,30 @@ def test_включение_возвращает_оживший_активный
     assert core.tunnel.started == [""]
 
 
+def test_автоподбор_не_сохраняет_резерв_после_поздней_перепроверки(monkeypatch):
+    core, reply = _start_core(monkeypatch, _link(),
+                              _link(uuid=UUID2, name="Second", path="/b"))
+    sid, tid = reply["subscription"], reply["tunnel"]
+    subscriptions.set_auto(sid, True)
+    active, spare = subscriptions.list_profiles(sid)
+    clock = [1000.0]
+    monkeypatch.setattr(service, "time",
+                        types.SimpleNamespace(monotonic=lambda: clock[0]))
+    calls = []
+
+    def during(name):
+        if name == active["id"] and len(calls) == 3:
+            clock[0] += service.AUTO_BUDGET
+
+    _prober(core, monkeypatch, {spare["id"]}, calls, during)
+
+    picked, error, previous = core._auto_select(tid)
+
+    assert [name for name, _ in calls] == [active["id"], spare["id"], active["id"]]
+    assert (picked, error, previous) == ("", "время автоподбора вышло", None)
+    assert _tunnel({"tunnel": tid})["active"] == active["id"]
+
+
 def test_включение_отбрасывает_результат_после_смены_поколения(monkeypatch):
     core, reply = _start_core(monkeypatch, _link(),
                               _link(uuid=UUID2, name="Second", path="/b"))
@@ -607,28 +631,41 @@ def test_отказ_основного_не_превышает_лимит_авт
     assert "лимит" in core.last_error
 
 
-def test_отказ_основного_не_берёт_запасной_после_бюджета(monkeypatch):
+def test_отказ_основного_после_бюджета_продолжает_со_следующего(monkeypatch):
     core, reply, side = _fallback_core(
-        monkeypatch, _link(), _link(uuid=UUID2, name="Second", path="/b"))
+        monkeypatch, _link(), _link(uuid=UUID2, name="Second", path="/b"),
+        _link(uuid="00000000-0000-4000-8000-000000000003", name="Third", path="/c"))
     sid = reply["subscription"]
     subscriptions.set_auto(sid, True)
-    live = subscriptions.list_profiles(sid)[1]
+    _, first, second = subscriptions.list_profiles(sid)
     clock = {"t": 1000.0}
     monkeypatch.setattr(service, "time",
                         types.SimpleNamespace(monotonic=lambda: clock["t"]))
-    calls, taken = [], []
+    calls, taken, failovers = [], [], []
 
     def probe(t, name, **kwargs):
         calls.append(name)
-        clock["t"] += service.AUTO_BUDGET + 1
+        if name == first["id"]:
+            clock["t"] += service.AUTO_BUDGET + 1
         return {"result": "up", "answer": ""}
+
     monkeypatch.setattr(core, "_finish_test", probe)
     monkeypatch.setattr(core, "_take_spare",
-                        lambda *a, **k: taken.append((a, k)) or {"ok": True})
+                        lambda t, name, **k: taken.append(name) or {"ok": True})
+    core.tunnel.main = side
+    monkeypatch.setattr(core.tunnel, "away", lambda: "direct", raising=False)
+    monkeypatch.setattr(core, "_failover_main",
+                        lambda verify=False: failovers.append(verify))
 
     assert core._fallback(side) is False
-    assert calls == [live["id"]]
+    assert calls == [first["id"]]
     assert taken == []
+    assert failovers == []
+    clock["t"] += service.DEAD_GAP
+
+    assert core._fallback(side) is True
+    assert calls == [first["id"], second["id"]]
+    assert taken == [second["id"]]
 
 
 def test_запасной_не_берётся_если_авто_выключено_до_записи(monkeypatch):
@@ -648,6 +685,27 @@ def test_запасной_не_берётся_если_авто_выключен
     assert result["ok"] is False and result.get("cancelled") is True
     assert applied == []
     assert _tunnel({"tunnel": tid})["active"] == dead["id"]
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_ошибка_ручного_переключения_возвращает_прежний_профиль(monkeypatch, repeat):
+    core, reply = _start_core(monkeypatch, _link(),
+                              _link(uuid=UUID2, name="Second", path="/b"))
+    tid = reply["tunnel"]
+    active, spare = subscriptions.list_profiles(reply["subscription"])
+
+    def apply():
+        assert _tunnel({"tunnel": tid})["active"] == spare["id"]
+        if repeat:
+            assert core.handle("set-active", {"tunnel": tid, "name": spare["id"]}, True)["ok"]
+        return {"ok": False, "error": "профиль не применился"}
+
+    monkeypatch.setattr(core, "_apply_locked", apply)
+
+    result = core.handle("set-active", {"tunnel": tid, "name": spare["id"], "apply": True}, True)
+
+    assert result == {"ok": False, "error": "профиль не применился"}
+    assert _tunnel({"tunnel": tid})["active"] == (spare if repeat else active)["id"]
 
 
 def test_ошибка_применения_резерва_возвращает_прежний_активный(monkeypatch):

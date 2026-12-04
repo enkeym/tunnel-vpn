@@ -1322,12 +1322,19 @@ class Tunnel:
         живом старом — старый работает дальше, а метка прежняя — следующая правка
         попробует снова."""
         before = side.source
+        path = buildconfig.side_json(side.tid)
+        previous = buildconfig.read_json(path)
         err = self._place_side(side, cfg, stamp)
         if err:
             return err
         self.log(f"→ сменился конфиг «{side.title}» — перезапускаю только его процесс")
         err = self.restart_side(side)
         if err and side.alive():
+            if previous:
+                try:
+                    buildconfig.write_json(path, previous)
+                except OSError as exc:
+                    self.log(f"!! прежний конфиг «{side.title}» не вернуть: {exc}")
             side.source = before
         return err
 

@@ -1419,6 +1419,7 @@ def test_не_поднявшийся_на_новом_конфиге_старый
     tun, seen = live
     work = _side(tun, "work")
     old = work.proc
+    old_config = buildconfig.read_json(buildconfig.side_json("work"))
     seen["dies"] = {"work"}
     with open(tunnels.active_conf(tunnels.find(tunnels.load(), "work")), "a",
               encoding="utf-8") as fh:
@@ -1428,6 +1429,7 @@ def test_не_поднявшийся_на_новом_конфиге_старый
 
     assert side is work and "упал" in err
     assert work.proc is old and not old.terminated and work.slot == 0
+    assert buildconfig.read_json(buildconfig.side_json("work")) == old_config
     assert seen["picks"] == []
     seen["dies"] = set()
     assert [(s.tid, e) for s, e in tun.reload_sides()] == [("work", "")]

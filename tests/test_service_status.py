@@ -373,12 +373,19 @@ def test_статус_vless_отдаёт_имена_профилей(monkeypatch
     monkeypatch.setattr(service.tunnels, "list_confs",
                         lambda tid, proto="wg": ["p_0123456789abcdef"] if tid == "v" else [])
     monkeypatch.setattr(service.subscriptions, "list_profiles",
-                        lambda: [{"id": "p_0123456789abcdef", "name": "Токио"}])
+                        lambda: [{"id": "p_0123456789abcdef", "name": "Токио",
+                                  "fingerprint": "current"}])
+    reads = []
+    monkeypatch.setattr(service.subscriptions, "load",
+                        lambda: reads.append(True) or {"profiles": []})
+    core._conf_checks = {("v", "p_0123456789abcdef"): {"stamp": "current", "checking": True}}
 
     t = core._status()["tunnels"][0]
 
     assert t["active"] == "p_0123456789abcdef"
     assert t["names"] == {"p_0123456789abcdef": "Токио"}
+    assert t["tests"]["p_0123456789abcdef"]["checking"] is True
+    assert reads == []
 
 
 def test_отпечаток_vless_профиля_читает_подписки_один_раз(monkeypatch):
