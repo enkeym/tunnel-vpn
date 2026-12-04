@@ -32,12 +32,13 @@ paths:
   Пока дышат (`m.settling`) или плитка включённого туннеля с выбранным конфигом пишет «проверяю…» (`m.waiting`:
   без `check` или `checking`), `headOf` пишет «Проверяю…», а не «Всё работает»: условие `waiting` правится вместе с
   веткой `busy` в `cardState`. «Проверить все»
-  (`checkAll`): VPN работает — `send('check')`, выключен — `testGroup` каждой плитки (`cards.js`),
-  одной командой `test_group` на туннель;
+  (`checkAll`): `testGroup` каждой плитки (`cards.js`), одной командой `test_group` на туннель;
+  при работающем VPN дополнительно `send('check')`;
   крутится только за свою проверку — `CHECKING && CHECK_BY_HAND` или `testingAny(s) && TEST_ALL`, а заблокирована
-  при любой (`CHECKING || testingAny(s)`); `TESTING`, `TEST_ALL` — в `model.js`: `topbar.js` грузится раньше `cards.js`.
-  Проверку после включения и при открытии окна показывает ↻ плиток: в `paintCard` он крутится, пока `cardState` даёт
-  `busy` («проверяю…»). `checkStart/checkSides/checkDone` —
+  при `CHECKING || (testingAny(s) && TEST_ALL)`; одиночная проверка не мешает запустить остальные.
+  `TESTING`, `TEST_ALL` — в `model.js`: `topbar.js` грузится раньше `cards.js`.
+  В `paintCard` ↻ группы крутится, если `cardState` даёт `busy` («проверяю…») и все конфиги в группе проверяются.
+  `checkStart/checkSides/checkDone` —
   в `model.js`. Вид карточки (`cardState`) и проблема того же туннеля (`problemsOf`) обязаны совпадать по виду:
   молчащий «по списку» — warn и там, и там.
 - Ошибка запуска: `last_error` из `lib/tunnelvpn/service.py:_status` (при `retrying` — «Жду сеть…») → `headOf` в
@@ -47,9 +48,8 @@ paths:
   `exit_state`/`out` у основного; меню ⋮ (`cardMenu` у любого профиля, у неактивного — «Сделать активным») — «Всё остальное через этот
   туннель»/«Запасным к» только при `full`, вопрос при удалении последнего — по `rules` (`dropAsk`),
   «Выключить»/«Включить» у всех (`flipEnabled`, только флаг), круглая кнопка ⏻ (`r.pow` → `tilePower`,
-  `aria-pressed` по `enabled`, `working` пока `WANT` или VPN включается/выключается; `WANT` снимает `sendWanted` по
-  ответу моста — `window.py` отвечает после `refresh` со статусом после команды; ветка `_dispatch` без `refresh` до
-  возврата вернёт кнопку к прошлому статусу) — у любого
+  `aria-pressed` по `enabled`, `working` пока `WANT` или VPN включается/выключается; ответ моста подтверждает
+  постановку в очередь, а `WANT` снимается после подтверждающего статуса, ошибки или истечения `PENDING_MS`) — у любого
   туннеля с конфигом, нажать — только с выбранным (`confOf`). VPN выключен — `startOnly` шлёт
   `start_only {tunnel}` → `window.py:_dispatch` → `start-only` службы (`_do_start(only=…)`: флаги одной
   записью и start под одним замком, не поднялся — флаги как были). Выключен последний включённый при живом VPN — `toggleVpn` (stop), флаг остаётся: пустой набор

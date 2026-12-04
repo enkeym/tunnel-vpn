@@ -9,7 +9,6 @@ JS = os.path.join(ROOT, "lib", "tunnelvpn", "ui", "js")
 
 SIGNS = ("const WANT = new Map();",
          "function wanted(",
-         "function sendWanted(",
          "const PENDING_MS")
 
 

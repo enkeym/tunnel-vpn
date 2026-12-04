@@ -474,10 +474,10 @@ def _clock(monkeypatch, start=0.0):
     return now
 
 
-def _settle_scene(core, monkeypatch, start=5.0, started=0.0):
+def _settle_scene(core, monkeypatch, start=5.0, started=1.0, tid="t1"):
     monkeypatch.setattr(service, "SWAP_WAIT", 60.0)
     now = _clock(monkeypatch, start)
-    core.tunnel.sides = [types.SimpleNamespace(alive=lambda: True, started=started)]
+    core.tunnel.sides = [types.SimpleNamespace(alive=lambda: True, started=started, tid=tid)]
     asked = []
     monkeypatch.setattr(probe, "trial_check", lambda *a: asked.append(now[0]) or ("up", ""))
     return asked
@@ -488,15 +488,23 @@ def test_свежий_процесс_проверка_ждёт_стабилиз�
     asked = _settle_scene(core, monkeypatch)
 
     assert core._test_conf("t1", "w1")["test"]["result"] == "up"
-    assert asked == [probe.SIDE_SETTLE]
+    assert asked == [1.0 + probe.SIDE_SETTLE]
+
+
+def test_свежий_соседний_туннель_не_задерживает_проверку(core, monkeypatch):
+    _tunnel(monkeypatch, include=["corp.example"])
+    asked = _settle_scene(core, monkeypatch, tid="other")
+
+    assert core._test_conf("t1", "w1")["test"]["result"] == "up"
+    assert asked == [5.0]
 
 
 def test_давний_процесс_проверка_не_ждёт(core, monkeypatch):
     _tunnel(monkeypatch, include=["corp.example"])
-    asked = _settle_scene(core, monkeypatch, start=probe.SIDE_SETTLE + 1.0)
+    asked = _settle_scene(core, monkeypatch, start=probe.SIDE_SETTLE + 2.0)
 
     assert core._test_conf("t1", "w1")["test"]["result"] == "up"
-    assert asked == [probe.SIDE_SETTLE + 1.0]
+    assert asked == [probe.SIDE_SETTLE + 2.0]
 
 
 def test_без_живых_процессов_проверка_не_ждёт(core, monkeypatch):
@@ -543,12 +551,13 @@ def _vless(core, monkeypatch):
     return {"id": "t1", "name": "Работа", "mode": "list", "proto": "vless", "include": []}
 
 
-def test_vless_свежий_процесс_проверка_ждёт_стабилизации(core, monkeypatch):
+@pytest.mark.parametrize("tid, asked_at", [("t1", 1.0 + probe.SIDE_SETTLE), ("other", 5.0)])
+def test_vless_проверка_ждёт_только_свой_процесс(core, monkeypatch, tid, asked_at):
     t = _vless(core, monkeypatch)
-    asked = _settle_scene(core, monkeypatch)
+    asked = _settle_scene(core, monkeypatch, tid=tid)
 
     assert core._finish_test(t, "w1", settle=True)["result"] == "up"
-    assert asked == [probe.SIDE_SETTLE]
+    assert asked == [asked_at]
     assert core.tunnel.trials == ["t1"]
 
 

@@ -107,8 +107,10 @@ paths:
   `sides` — `lib/tunnelvpn/tunnel.py:reload_sides` (перезапуск боковых со сменившейся меткой `Side.source`),
   затем `_forget_side` (таймауты и пауза по туннелю); `None` от неё → `_stop_locked` + `_start_locked` под тем
   же `lock` (между ними никто не вклинится: ни вторая правка с «off», ни start с отказом). Отказ sing-box
-  перечитать rule-set — тоже `None` от `reload_sides`, полный перезапуск сразу. CLI `use`/
-  `profile` шлёт `apply` после удачного `set-active`/`set-profile` и печатает по `applied`; отказ `apply` — код 1.
+  перечитать rule-set — тоже `None` от `reload_sides`, полный перезапуск сразу. Окно и CLI `use` шлют
+  `set-active` с `apply: true`: `_switch_active` выбирает и применяет конфиг под одним `lock` и возвращает
+  прежний выбор при сбое, если его не заменил новый. Без `applied` в ответе старой службы оба клиента шлют
+  отдельный `apply`; CLI печатает итог по `applied`. CLI `profile` шлёт `apply` после `set-profile`; отказ — код 1.
   План из `live_plan` уходит в `reload_sides(plan)` — сборка одна. Трей `apply` не шлёт.
   Новый `applied` — CLI `_apply` его не печатает.
 - `start` без единого `.conf` (`lib/tunnelvpn/service.py:_any_conf` в `_start_locked`) — `{ok: False, error: NO_CONFS}`

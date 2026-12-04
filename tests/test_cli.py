@@ -67,7 +67,7 @@ def test_use_выбирает_конфиг_туннеля(sent, capsys):
 
     assert cli.main(["use", "Личный", "nl-1"]) == 0
 
-    assert sent[0] == ("set-active", {"tunnel": "Личный", "name": "nl-1"})
+    assert sent[0] == ("set-active", {"tunnel": "Личный", "name": "nl-1", "apply": True})
     assert "home: nl-1" in capsys.readouterr().out
 
 
@@ -208,10 +208,11 @@ def test_выбор_конфига_сразу_применяется(sent, argv,
     ({"ok": True, "applied": "full"}, "VPN перезапущен"),
 ])
 def test_use_показывает_как_применилось(sent, capsys, reply, shown):
-    sent.replies["apply"] = reply
+    sent.replies["set-active"] = reply
 
     assert cli.main(["use", "home", "nl-1"]) == 0
 
+    assert [op for op, _ in sent] == ["set-active"]
     assert shown in capsys.readouterr().out
 
 

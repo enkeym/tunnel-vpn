@@ -1,6 +1,8 @@
 """Окно: конфиги и правила по id туннеля — вопрос о месте конфига, удаление
 последнего, списки правил из файла."""
 
+import pytest
+
 from conftest import NoTimer, SyncThread, vpn_key
 from tunnelvpn import ipc, window
 
@@ -219,16 +221,26 @@ def test_удаление_последнего_передаёт_выбор_о_т
     assert ("closeSheet", None) in shown
 
 
-def test_выбор_конфига_без_прав_по_id_туннеля(monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_выбор_конфига_без_прав_по_id_туннеля(monkeypatch, legacy):
     api, admin, _ = _api(monkeypatch, [])
     calls = []
-    monkeypatch.setattr(ipc, "call", lambda op, **kw: calls.append((op, kw)) or
-                        {"ok": True, "status": {}})
+    selected = {"ok": True, "tunnel": "home", "active": "de-2"}
+    if not legacy:
+        selected["applied"] = "sides"
+
+    def call(op, **kw):
+        calls.append((op, kw))
+        return selected if op == "set-active" else {"ok": True, "status": {}}
+
+    monkeypatch.setattr(ipc, "call", call)
 
     api.send("use_config", {"tunnel": "home", "name": "de-2"})
 
     # set-active в USER_OPS: клик по запасному не спрашивает UAC.
-    assert ("set-active", {"tunnel": "home", "name": "de-2"}) in calls
+    assert calls[0] == ("set-active", {"tunnel": "home", "name": "de-2", "apply": True})
+    assert [op for op, _ in calls if op in ("apply", "status")] == (
+        ["apply", "status"] if legacy else ["status"])
     assert admin == []
 
 
@@ -342,7 +354,8 @@ def test_полный_перезапуск_идёт_сразу_без_вопро
 
     api.send("use_config", {"tunnel": "home", "name": "de-2"})
 
-    assert ("apply", {}) in calls
+    assert ("set-active", {"tunnel": "home", "name": "de-2", "apply": True}) in calls
+    assert ("apply", {}) not in calls
     assert "askFull" not in [fn for fn, _ in shown]
     assert "failed" not in [fn for fn, _ in shown]
 
@@ -438,11 +451,12 @@ def test_группа_проверяется_последовательно_вы
     calls = []
     monkeypatch.setattr(ipc, "call", lambda op, **kw: calls.append((op, kw)) or
                         {"ok": True, "status": {}})
+    arg = {"tunnel": "home", "names": ["pt", "de", "nl"]}
 
-    api._test_group({"tunnel": "home", "names": ["pt", "de", "nl"]})
+    api._test_group(arg)
 
     assert [kw["name"] for op, kw in calls if op == "test-config"] == ["pt", "de", "nl"]
-    assert [arg["name"] for fn, arg in shown if fn == "testDone"] == ["pt", "de", "nl"]
+    assert shown == [("render", {}), ("testDone", arg)]
 
 
 def test_галочка_журнала_отпускается_и_при_отказе(monkeypatch):

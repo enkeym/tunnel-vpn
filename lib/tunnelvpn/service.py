@@ -326,6 +326,9 @@ def _clash(t, other, conf, conf_name=""):
     return found
 
 
+_ActiveChoice = collections.namedtuple("_ActiveChoice", "tunnel previous token")
+
+
 class Core:
     """Логика службы, отделённая от обвязки Windows.
 
@@ -425,6 +428,7 @@ class Core:
     # (id туннеля, имя конфига) → {result, answer, at, stamp, checking}: итоги
     # _test_conf. Пишется новым словарём под _tests_lock: статус читает без замка.
     _conf_checks = {}
+    _active_choices = {}
     # Номер статуса (rev): окно не кладёт статус старше показанного (core.js:render).
     # От часов с загрузки системы — перезапущенная служба счёт с нуля не начинает;
     # +1 — часы Windows грубые, два статуса в один тик всё равно по порядку.
@@ -581,6 +585,8 @@ class Core:
                 if op == "set-active":
                     self._spares_next = {
                         k: v for k, v in self._spares_next.items() if k != tid}
+        if op == "set-active" and payload.get("apply") is True:
+            return self._switch_active(payload.get("name", ""), payload.get("tunnel", ""))
         with tunnels.LOCK:
             return self._handle(op, payload, trusted)
 
@@ -795,11 +801,14 @@ class Core:
                          for t in data["tunnels"]
                          for confs in [tunnels.list_confs(
                              t["id"], t.get("proto", "wg"))]]
+        profile_stamps = {}
         if any(t.get("proto") == "vless" for t in st["tunnels"]):
             try:
-                names = {p["id"]: p["name"] for p in subscriptions.list_profiles()}
+                profiles = subscriptions.list_profiles()
             except (OSError, ValueError):
-                names = {}
+                profiles = []
+            names = {p["id"]: p["name"] for p in profiles}
+            profile_stamps = {p["id"]: p["fingerprint"] for p in profiles}
             for t in st["tunnels"]:
                 if t.get("proto") == "vless":
                     t["names"] = {c: names.get(c, c) for c in t["confs"]}
@@ -816,7 +825,8 @@ class Core:
                      seq=seq if fresh else 0, last=last.get(t["id"], ""),
                      checking=st["checking"] and (
                          not fresh or seq < st.get("check_seq", 0)),
-                     tests=self._tests_of(t["id"], t["confs"], t.get("proto", "wg")))
+                     tests=self._tests_of(t["id"], t["confs"], t.get("proto", "wg"),
+                                          profile_stamps))
         # Основной включили или сменили на живом VPN (_apply): пока его процесс
         # поднимается, выход и его замер — от прежней раскладки, без основного
         # это direct. Окно и трей прочли бы его как запасной выход нового
@@ -992,18 +1002,19 @@ class Core:
 
     # ------------------------------------------------- проверка конфига
 
-    def _tests_of(self, tid, confs, proto="wg"):
+    def _tests_of(self, tid, confs, proto="wg", profile_stamps=None):
         """{имя: {result, answer, at, checking}} проверок конфигов туннеля tid,
         что лежат сейчас: заменённый файл — уже не тот конфиг."""
         out = {}
+        confs = set(confs)
         for (owner, name), rec in self._conf_checks.items():
-            if (owner == tid and name in confs
-                    and rec.get("stamp") == self._conf_stamp(tid, name, proto)):
-                if not (rec.get("result") or rec.get("checking")):
-                    continue
+            if owner != tid or name not in confs or not (rec.get("result") or rec.get("checking")):
+                continue
+            stamp = (profile_stamps.get(name) if proto == "vless" and profile_stamps is not None
+                     else self._conf_stamp(tid, name, proto))
+            if rec.get("stamp") == stamp:
                 out[name] = {"result": rec.get("result"), "answer": rec.get("answer"),
-                             "at": rec.get("at"),
-                             "checking": bool(rec.get("checking"))}
+                             "at": rec.get("at"), "checking": bool(rec.get("checking"))}
         return out
 
     def _note_test(self, key, **rec):
@@ -1143,15 +1154,14 @@ class Core:
         while self._side_started(tid) == started and time.monotonic() < deadline:
             time.sleep(0.25)
 
-    def _await_settled(self):
+    def _await_settled(self, tid):
         deadline = time.monotonic() + SWAP_WAIT
-        while not self.prober.stop_event.is_set() and time.monotonic() < deadline:
+        while not self.prober.stop_event.is_set():
+            started = self._side_started(tid)
             now = time.monotonic()
-            fresh = [s for s in self.tunnel.sides
-                     if s.alive() and now - s.started < probe.SIDE_SETTLE]
-            if not fresh:
+            left = min(started + probe.SIDE_SETTLE, deadline) - now
+            if not started or left <= 0:
                 return
-            left = min(s.started + probe.SIDE_SETTLE - now for s in fresh)
             time.sleep(min(left, probe.SETTLE_PAUSE))
 
     def _trial_lock(self, tid):
@@ -1218,7 +1228,7 @@ class Core:
             if running is not None:
                 return running
             if settle:
-                self._await_settled()
+                self._await_settled(t["id"])
             running = self._test_running(t, conf, what, alone)
             if running is not None:
                 return running
@@ -1244,7 +1254,7 @@ class Core:
             if running is not None:
                 return running
             if settle:
-                self._await_settled()
+                self._await_settled(t["id"])
             running = self._test_running(t, profile, what, alone)
             if running is not None:
                 return running
@@ -1481,7 +1491,7 @@ class Core:
                 self.tunnel.stop()
                 guard_err = "" if was_up else self._release_guard()
                 if auto_was:
-                    self._restore_auto_active(auto_was, picked)
+                    self._restore_active(auto_was, picked)
                 if was:
                     self._restore_flags(was)
                 if guard_err:
@@ -1498,7 +1508,7 @@ class Core:
                 self.tunnel.stop()
                 guard_err = "" if was_up else self._release_guard()
                 if auto_was:
-                    self._restore_auto_active(auto_was, picked)
+                    self._restore_active(auto_was, picked)
                 if was:
                     self._restore_flags(was)
                 if guard_err:
@@ -1591,18 +1601,26 @@ class Core:
         if not r["ok"]:
             self.log(f"!! флаги туннелей не вернуть: {r['error']}")
 
-    def _restore_auto_active(self, prev, picked):
-        tid, was = prev
+    def _restore_active(self, prev, picked):
+        tid = prev.tunnel
         try:
             with tunnels.LOCK:
                 data = tunnels.load()
                 t = tunnels.find(data, tid)
-                if t is None or (t.get("active") or "") != picked:
+                if (t is None or (t.get("active") or "") != picked
+                        or self._active_choices.get(tid) is not prev.token):
                     return
-                t["active"] = was
-                tunnels.save(data)
+                self._write_active(data, t, prev.previous)
         except (OSError, ValueError) as exc:
             self.log(f"!! прежний профиль не вернуть: {exc}")
+
+    def _write_active(self, data, t, name):
+        previous = t.get("active") or ""
+        t["active"] = name
+        tunnels.save(data)
+        choice = object()
+        self._active_choices = {**self._active_choices, t["id"]: choice}
+        return _ActiveChoice(t["id"], previous, choice)
 
     def _wake_all(self):
         """Нет включённого туннеля с конфигом — включает все: выключенный
@@ -2669,33 +2687,29 @@ class Core:
             at = names.index(last)
             names = names[at + 1:] + names[:at + 1]
 
-        def policy():
+        def policy_changed():
+            if auto is None:
+                return False
             now = self._auto_snapshot(tid)
-            return now[1] if now else None
+            return now is None or now[1] != auto
 
-        def stale():
-            return auto is not None and (policy() != auto
-                                         or time.monotonic() >= deadline)
-
-        def limited():
-            if tries < limit_tries and time.monotonic() < deadline:
-                return None
+        def remember_progress():
             with self._cmd_lock:
                 if last_checked is not None:
                     self._spares_next = {**self._spares_next, tid: last_checked}
+
+        def limit_error():
+            remember_progress()
             return {"ok": False,
                     "error": (f"Автоподбор «{t['name']}» не уложился в лимит проверок"
                               if auto is not None else
                               f"Перебор «{t['name']}» не уложился в лимит проверок")}
 
         for name in names:
-            if cancelled():
+            if cancelled() or policy_changed():
                 return {"ok": False, "cancelled": True}
-            if auto is not None and policy() != auto:
-                return {"ok": False, "cancelled": True}
-            over = limited()
-            if over is not None:
-                return over
+            if tries >= limit_tries or time.monotonic() >= deadline:
+                return limit_error()
             current, _ = self._spares(tid)
             if current != expected:
                 return {"ok": False, "cancelled": True}
@@ -2708,7 +2722,10 @@ class Core:
             current, _ = self._spares(tid)
             if (cancelled() or current != expected
                     or stamp != self._conf_stamp(tid, name, proto)
-                    or stale()):
+                    or policy_changed()):
+                return {"ok": False, "cancelled": True}
+            if auto is not None and time.monotonic() >= deadline:
+                remember_progress()
                 return {"ok": False, "cancelled": True}
             if result == "up":
                 applied = (take(current, name, auto=auto) if auto is not None
@@ -2843,7 +2860,7 @@ class Core:
                 return {"ok": False, "cancelled": True}
             proto = t.get("proto", "wg")
             stamp = self._conf_stamp(t["id"], name, proto)
-            was = t.get("active") or ""
+            previous = None
             r = {"ok": False, "cancelled": True}
             try:
                 with tunnels.LOCK, subscriptions.LOCK:
@@ -2858,8 +2875,7 @@ class Core:
                             and (nt.get("active") or "") == (t.get("active") or "")
                             and (auto is None or (fresh == auto and name in fresh))
                             and name in tunnels.list_confs(nt["id"], proto)):
-                        nt["active"] = name
-                        tunnels.save(data)
+                        previous = self._write_active(data, nt, name)
                         r = {"ok": True, "tunnel": nt["id"], "active": name}
             except (OSError, ValueError):
                 r = {"ok": False, "cancelled": True}
@@ -2901,7 +2917,7 @@ class Core:
                 return {"ok": True}
             finally:
                 if auto is not None and not confirmed:
-                    self._restore_auto_active((t["id"], was), name)
+                    self._restore_active(previous, name)
         finally:
             if not locked:
                 self.lock.release()
@@ -3806,10 +3822,6 @@ class Core:
                     or self.prober.stop_event.is_set()
                     or time.monotonic() >= deadline)
 
-        def done(picked, err):
-            prev = (t["id"], active) if picked and active and picked != active else None
-            return picked, err, prev
-
         def probe(name):
             return self._finish_test(t, name, alone=True)["result"] == "up"
 
@@ -3821,40 +3833,42 @@ class Core:
                     nt = tunnels.find(now, t["id"])
                     if (nt is None or nt.get("proto") != "vless"
                             or (nt.get("active") or "") != active):
-                        return False
+                        return None
                     fresh = {p["id"]: p["fingerprint"]
                              for p in self._auto_profiles(nt, sub_now)}
-                    if fresh != marks or name not in fresh:
-                        return False
-                    nt["active"] = name
-                    tunnels.save(now)
+                    if fresh != marks or name not in fresh or stale():
+                        return None
+                    return self._write_active(now, nt, name)
             except (OSError, ValueError):
-                return False
-            return True
+                return None
 
+        timed_out = "", "время автоподбора вышло", None
         if active and self._last_up_here(t, active):
-            return done(active, "")
+            return active, "", None
         if active:
-            if probe(active):
-                if stale():
-                    return done("", "время автоподбора вышло")
-                return done(active, "")
+            works = probe(active)
             if stale():
-                return done("", "время автоподбора вышло")
+                return timed_out
+            if works:
+                return active, "", None
         for name in [pid for pid in marks if pid != active][:AUTO_CANDIDATES]:
             if stale():
-                return done("", "время автоподбора вышло")
-            if not probe(name):
-                continue
+                return timed_out
+            works = probe(name)
             if stale():
-                return done("", "время автоподбора вышло")
-            if active and probe(active):
-                return (done("", "время автоподбора вышло") if stale()
-                        else done(active, ""))
-            if not commit(name):
-                return done("", "результат автоподбора устарел")
-            return done(name, "")
-        return done("", "рабочих профилей не нашлось")
+                return timed_out
+            if not works:
+                continue
+            active_works = active and probe(active)
+            if stale():
+                return timed_out
+            if active_works:
+                return active, "", None
+            previous = commit(name)
+            if previous is None:
+                return timed_out if stale() else ("", "результат автоподбора устарел", None)
+            return name, "", previous
+        return "", "рабочих профилей не нашлось", None
 
     def _list_subscriptions(self):
         try:
@@ -4161,7 +4175,27 @@ class Core:
             self._drop_tunnel(src["id"])
         return {"ok": True, "tunnel": dst["id"], "name": name}
 
-    def _set_active(self, name, tunnel="", kind=""):
+    def _switch_active(self, name, tid):
+        if not self.lock.acquire(timeout=APPLY_WAIT):
+            return {"ok": False, "error": f"уже идёт: {self.busy or 'операция'}"}
+        try:
+            with tunnels.LOCK:
+                selected = self._set_active(name, tunnel=tid, with_previous=True)
+            if not selected["ok"]:
+                return selected
+            previous = selected.pop("previous")
+            applied = False
+            try:
+                reply = self._apply_locked()
+                applied = reply["ok"]
+                return {**selected, **reply} if applied else reply
+            finally:
+                if not applied:
+                    self._restore_active(previous, name)
+        finally:
+            self.lock.release()
+
+    def _set_active(self, name, tunnel="", kind="", *, with_previous=False):
         """Делает name активным конфигом туннеля; '' — снять выбор."""
         try:
             data, t = self._load_target(tunnel, kind)
@@ -4173,12 +4207,14 @@ class Core:
                     "error": (f"нет профиля {name} в туннеле «{t['name']}»"
                               if proto == "vless"
                               else f"нет конфига {name}.conf в туннеле «{t['name']}»")}
-        t["active"] = name
         try:
-            tunnels.save(data)
+            previous = self._write_active(data, t, name)
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
-        return {"ok": True, "tunnel": t["id"], "active": name}
+        reply = {"ok": True, "tunnel": t["id"], "active": name}
+        if with_previous:
+            reply["previous"] = previous
+        return reply
 
     def _set_enabled(self, tunnel, on, replace=False):
         """Включает или выключает туннель: у выключенного нет процесса
@@ -4551,6 +4587,8 @@ class Core:
         папку без туннеля, а не туннель без конфигов. Такую папку _new_tid
         обходит."""
         self.prober.forget_check(tid)
+        with tunnels.LOCK:
+            self._active_choices = {k: v for k, v in self._active_choices.items() if k != tid}
         try:
             shutil.rmtree(tunnels.conf_dir(tid))
         except FileNotFoundError:
