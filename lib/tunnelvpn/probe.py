@@ -572,11 +572,12 @@ class Prober:
     # ------------------------------------------------------------ сетевые
 
     @staticmethod
-    def _get(url, timeout, proxy=""):
+    def _get(url, timeout, proxy="", direct=False):
         try:
-            if proxy:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-                    {"http": proxy, "https": proxy}))
+            if proxy or direct:
+                rules = {"http": proxy, "https": proxy} if proxy else {}
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler(rules))
                 with opener.open(url, timeout=timeout) as r:
                     return r.read().decode("utf-8", "replace").strip()
             with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -816,8 +817,11 @@ class Prober:
     def _slow_v6(self, gen=None):
         if gen is None:
             gen = self.route_gen()
-        # IPv6: любой ответ здесь означает, что трафик идёт мимо туннеля.
-        v6 = self._get("https://api6.ipify.org", 6, self._proxy_url())
+        # IPv6 в proxy-режиме законно идёт через туннель: проверяем мимо
+        # прокси, где физический аплинк закрыт брандмауэром. TUN-режим
+        # отвергает IPv6 без v6-выхода rule-set.
+        direct = self.snapshot().get("net_mode") == "proxy"
+        v6 = self._get("https://api6.ipify.org", 6, direct=direct)
         self.set_if(gen,
                     v6_leak=v6 if re.match(r"^[0-9a-fA-F:]+$", v6 or "") else "")
 
