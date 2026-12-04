@@ -1102,6 +1102,26 @@ def test_адрес_выхода_в_proxy_спрашивается_через_mi
     assert seen and set(seen) == {"127.0.0.1:1090"}
 
 
+@pytest.mark.parametrize("st, expected", [
+    ({}, False),
+    ({"net_mode": "proxy", "proxy": "127.0.0.1:1090"}, True),
+])
+def test_ipv6_проверяется_мимо_прокси_только_в_proxy_режиме(monkeypatch, st, expected):
+    seen = []
+
+    def get(url, timeout, proxy="", direct=False):
+        seen.append((url, timeout, proxy, direct))
+        return ""
+
+    p = probe.Prober()
+    monkeypatch.setattr(p, "_get", get)
+    p.set(**st)
+
+    p._slow_v6()
+
+    assert seen == [("https://api6.ipify.org", 6, "", expected)]
+
+
 def test_status_пишет_режим_и_up_по_нему(monkeypatch, tmp_path):
     status = tmp_path / "status.json"
     monkeypatch.setattr(probe.paths, "STATUS_JSON", str(status))
