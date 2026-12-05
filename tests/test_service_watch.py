@@ -67,7 +67,6 @@ class _Alive:
 class _Tunnel:
     # Как у настоящего: основной — по main_id.
     main = tunnel.Tunnel.main
-    net_mode = "tun"
 
     def __init__(self, prober):
         self.prober = prober
@@ -2649,32 +2648,6 @@ def test_правка_без_смены_процессов_проверку_не
     assert not core.prober._remeasure.is_set()
 
 
-def test_смена_режима_сети_перезапускает_vpn(monkeypatch):
-    core = _core(monkeypatch)
-    data = tunnels.validate({"net_mode": "proxy", "tunnels": [
-        {"id": "home", "name": "Личный", "mode": "all", "enabled": True}]})
-    monkeypatch.setattr(service.tunnels, "load", lambda: data)
-
-    assert core._apply() == {"ok": True, "applied": "full"}
-
-    assert core.tunnel.starts == 1
-    assert _said(core, "режим сети: proxy — перезапускаю VPN")
-
-
-def test_правка_в_proxy_не_ставит_kill_switch(monkeypatch, wfp):
-    core = _core(monkeypatch)
-    core.tunnel.net_mode = "proxy"
-    data = tunnels.validate({"net_mode": "proxy", "kill_switch": True, "tunnels": [
-        {"id": "home", "name": "Личный", "mode": "all", "enabled": True,
-         "exclude_apps": []}]})
-    monkeypatch.setattr(service.tunnels, "load", lambda: data)
-    _reload(monkeypatch, core, [])
-
-    assert core._apply() == {"ok": True, "applied": "sides", "restarted": []}
-
-    assert wfp.rules == []
-
-
 def test_ошибка_перезапуска_туннеля_в_ответе_и_журнале(monkeypatch):
     core = _core(monkeypatch)
     _reload(monkeypatch, core, [(core.tunnel.work, "«Работа»: не удалось разрешить x")])
@@ -3180,43 +3153,6 @@ def test_живой_dns_не_трогает_основной(monkeypatch):
     _rounds(core, 2)
 
     assert core.tunnel.outs == [] and core.tunnel.restarts == []
-
-
-def test_успешный_старт_сбрасывает_счётчик_мёртвого_прокси(monkeypatch):
-    core = _core(monkeypatch)
-    core._proxy_bad = 1
-
-    assert core._start_locked()["ok"] is True
-
-    assert core._proxy_bad == 0
-
-
-def test_в_proxy_режиме_открытый_вход_сторож_не_перезапускает(monkeypatch):
-    core = _core(monkeypatch)
-    core.tunnel.net_mode = "proxy"
-    core.prober.set(net_mode="proxy", proxy="127.0.0.1:1090", proxy_open=True,
-                    tun=None, r_low=False)
-
-    _rounds(core, service.PROXY_DOWN_ROUNDS * 2)
-
-    assert core.tunnel.starts == 0
-    # tun нет: маршруты к пирам не сверяются.
-    assert core.tunnel.mends == 0
-
-
-def test_в_proxy_режиме_закрытый_вход_перезапускает_после_двух_кругов(monkeypatch):
-    core = _core(monkeypatch)
-    core.tunnel.net_mode = "proxy"
-    core.prober.set(net_mode="proxy", proxy="127.0.0.1:1090", proxy_open=False,
-                    tun=None, r_low=False)
-
-    state = _rounds(core, service.PROXY_DOWN_ROUNDS - 1)
-    assert core.tunnel.starts == 0
-
-    _rounds(core, 1, state)
-
-    assert core.tunnel.starts == 1
-    assert _said(core, "прокси-вход не принимает соединения")
 
 
 def test_отказ_doh_при_живом_выходе_пересобирает_на_tcp(monkeypatch, _dns_file):

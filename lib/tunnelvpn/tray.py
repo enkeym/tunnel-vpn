@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 
-from . import instance, ipc, paths, portable, settings, sysproxy, tunnels, update, window
+from . import instance, ipc, paths, portable, settings, tunnels, update, window
 from .icon import TRAY, rgba
 from .icon import tray as tray_image
 from .settings import TRAY_TASK
@@ -229,7 +229,6 @@ class Tray:
         # id «по списку», о чьём молчании уже сказали (_note_silent): уведомление
         # — одно на переход в «не отвечает», а не на каждый опрос.
         self._told_silent = frozenset()
-        self._proxy_target = ""
 
     # ------------------------------------------------------------- статус
 
@@ -260,11 +259,6 @@ class Tray:
             self._maybe_heal(exc)
             # Установщик остановил службу — это ход обновления, не сбой.
             new = "busy" if self.installing or self._healing else "error"
-        target = (self.status.get("proxy", "")
-                  if self.status.get("net_mode") == "proxy" else "")
-        if target != self._proxy_target:
-            sysproxy.notify()
-            self._proxy_target = target
         self._note_silent()
         if new != self.state:
             self.state = new

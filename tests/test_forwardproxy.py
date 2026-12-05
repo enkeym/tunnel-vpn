@@ -11,7 +11,7 @@ import urllib.request
 
 import pytest
 
-from tunnelvpn import buildconfig, paths, probe, proxy, service, subscriptions, sysproxy, tunnel, tunnels
+from tunnelvpn import buildconfig, paths, probe, proxy, service, subscriptions, tunnel, tunnels
 
 
 @pytest.mark.parametrize("scheme,kind,version", [
@@ -114,7 +114,7 @@ def proxy_network(monkeypatch, tmp_path):
         return contextlib.nullcontext(types.SimpleNamespace(status=state.statuses[port]))
 
     monkeypatch.setattr(tunnel.subprocess, "Popen", Process)
-    monkeypatch.setattr(sysproxy, "port_open", lambda port, timeout=0.5: True)
+    monkeypatch.setattr(tunnel, "_port_open", lambda port: True)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", open_response)
     return state
 

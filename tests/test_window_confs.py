@@ -469,17 +469,6 @@ def test_галочка_журнала_отпускается_и_при_отка
     assert "logLevelDone" in fns and "failed" in fns
 
 
-def test_переключатель_режима_сети_шлёт_команду_и_перезапускает(monkeypatch):
-    for on, mode in ((True, "proxy"), (False, "tun")):
-        api, admin, shown = _api(monkeypatch, [{"ok": True}, {"ok": True}])
-
-        api.send("net_mode", on)
-
-        assert admin[0] == ("set-net-mode", {"mode": mode})
-        fns = [fn for fn, _ in shown]
-        assert "netModeDone" in fns
-
-
 def test_лист_правил_получает_только_поля_туннеля(monkeypatch):
     work = {"id": "work", "name": "Работа", "mode": "list", "active": "corp",
             "include": ["corp.example"], "exclude": ["198.51.100.7/32"],

@@ -52,7 +52,6 @@ LOCK = threading.RLock()
 # с сервером. Восьми хватает с запасом; больше — скорее ошибка, чем замысел.
 MAX_TUNNELS = 8
 MODES = ("list", "all")
-NET_MODES = ("tun", "proxy")
 PROTOS = ("wg", "vless")
 NAME_MAX_LEN = 40
 # Уровни журнала sing-box. Статистика адресов и сторож службы читают строки
@@ -127,7 +126,7 @@ def list_confs(tid, proto="wg"):
 
 def empty():
     return {"version": VERSION, "log_level": "info", "kill_switch": False,
-            "net_mode": "tun", "tunnels": []}
+            "tunnels": []}
 
 
 def _check_list(tunnel, key):
@@ -216,10 +215,6 @@ def validate(data):
     kill = data.get("kill_switch", False)
     if not isinstance(kill, bool):
         raise ValueError("tunnels.json: kill_switch должен быть true или false")
-    net_mode = data.get("net_mode") or "tun"
-    if net_mode not in NET_MODES:
-        raise ValueError(f"tunnels.json: режим сети {net_mode!r}, "
-                         f"ожидаю tun или proxy")
     raw = data.get("tunnels", [])
     if not isinstance(raw, list):
         raise ValueError("tunnels.json: tunnels должен быть списком")
@@ -235,7 +230,7 @@ def validate(data):
         raise ValueError(f"«весь остальной трафик» может забирать только один "
                          f"туннель, а не {', '.join(alls)}")
     result = {"version": VERSION, "log_level": level, "kill_switch": kill,
-              "net_mode": net_mode, "tunnels": tunnels}
+              "tunnels": tunnels}
     scope = data.get("kill_switch_main")
     if kill and isinstance(scope, str) and scope:
         result["kill_switch_main"] = scope

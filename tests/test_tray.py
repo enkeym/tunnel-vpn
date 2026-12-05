@@ -435,25 +435,6 @@ def test_после_включения_значок_зелёный_без_ожи
     assert _wait_state(t, "up") == "up"
 
 
-def test_трей_будит_прокси_в_сессии_пользователя(monkeypatch):
-    queue = [
-        {"net_mode": "proxy", "proxy": "127.0.0.1:1090"},
-        {"net_mode": "proxy", "proxy": "127.0.0.1:1090"},
-        {"net_mode": "proxy", "proxy": ""},
-    ]
-    monkeypatch.setattr(ipc, "call",
-                        lambda op, **_kw: {"status": queue.pop(0)})
-    told = []
-    monkeypatch.setattr(tray.sysproxy, "notify", lambda: told.append(1))
-    t = tray.Tray()
-
-    t._poll_once()
-    t._poll_once()
-    t._poll_once()
-
-    assert told == [1, 1]
-
-
 def test_опрос_начинается_только_после_показа_значка(monkeypatch):
     """Цвет, сменённый до visible=True, pystray терял: значок серел при up."""
     seen = []
