@@ -32,8 +32,8 @@ paths:
   `tray._main_on`): от него `direct` («Запасной выход»), `headOf`, `roleOf`, выход/IPv6/запасной в `settings.js`.
   Слот основного (любой `all`) — `cardMenu` «Запасным к» и `fateOf` в `rules.js`, как `tunnels.main_tunnel` в службе.
 - Пишущие операции (`lib/tunnelvpn/window.py:QUEUED_OPS`) мост не выполняет сам: `Api.send` кладёт
-  их в `Api._jobs` и отвечает `None` сразу, выполняет один рабочий поток (`Api._pump`,
-  `Api._drain_jobs`) по порядку. Операция, ответа которой страница ждёт через `request`
+  их через `Api._post` и отвечает `None` сразу; `Api._drain_jobs` выполняет их по порядку в одном потоке.
+  Операция, ответа которой страница ждёт через `request`
   (`lib/tunnelvpn/ui/js/core.js`), в `QUEUED_OPS` не попадает: `request` видит `None` как
   «нет ответа» и показывает ошибку там, где всё удалось. Итог длинной операции страница берёт
   из push-статуса (`render`, `failed`), а не из возврата `send`.
@@ -44,7 +44,8 @@ paths:
   (`topbar.js:toggleVpn`/`restartVpn` задают, `topbar.js:shouldStop` сверяет на каждой отрисовке,
   `cards.js:startOnly` ставит вместе с флагами). Отказ — `failed` → `ON_FAILED` чистит `WANT`
   целиком (откат) и снимает `PENDING` топ-бара, тост об ошибке. Свой `seq` у `set_enabled` при этом
-  обязателен: `wanted` — про отрисовку, порядок записи на VPN держит `_flip`.
+  обязателен: `wanted` — про отрисовку, порядок записи на VPN держит `_flip`. `Api._post` оставляет последний
+  из соседних `use_config` в очереди одного туннеля; уже начатая операция доходит до ответа.
 - Вызовы Python → JS: `lib/tunnelvpn/window.py:js` / `lib/tunnelvpn/window.py:jsn` с именем функции
   (`render`, `renderHowto`, `renderVersion`, `renderLogs`, `failed`, `closeSheet`,
   `showConf(tid, name, text)`, `askPlace`, `showRules`, `rulesSaved`, `rulesMoved`, `rulesFailed`, `fillRules`, `checkStart`,
@@ -80,7 +81,7 @@ paths:
   `RULES.left` и закрывает без вопроса «Отменить изменения?», ответ тогда — только тостом, `ON_FAILED` обнуляет `RULES`.
 - Правки туннелей → `lib/tunnelvpn/window.py:_apply`: op `apply` (`lib/tunnelvpn/service.py:_apply`) — служба
   сама решает, перезапускать процесс туннеля или всё, выключенный не включает; затем
-  `refresh(full=True)`. Окно само `stop`/`start` не шлёт — иначе интернет падал бы на каждую правку.
+  `refresh(full=True)` обновляет статус, версии и «Сейчас подключено». Окно само `stop`/`start` не шлёт.
   Сменилось то, что держит основной процесс, — служба тут же перезапускает VPN, без вопроса.
   `remove-config`/`remove-profile` отвечают `main`, но окно его больше не читает: reconnect всегда сразу.
   `roleOf(t, m)` в `lib/tunnelvpn/ui/js/cards.js` — «остальное → «основной»/напрямую» по тем же

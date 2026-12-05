@@ -9,7 +9,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-from tunnelvpn import netguard, paths, probe, service, subscriptions, tunnels, vless
+from tunnelvpn import buildconfig, netguard, paths, probe, service, subscriptions, tunnel, tunnels, vless
 from tunnelvpn.service import Core
 
 UUID1 = "00000000-0000-4000-8000-000000000001"
@@ -32,6 +32,37 @@ def _link(uuid=UUID1, name="Node", path="/ws"):
              "path": path, "host": HOST, "sni": HOST, "fp": "chrome"}
     return (f"vless://{uuid}@{HOST}:443?{urlencode(query)}"
             f"#{quote(name)}")
+
+
+def test_проверка_узнаёт_живой_vless_после_резолва_и_смены_слота(monkeypatch, tmp_path):
+    core = _core()
+    core.tunnel = vpn = tunnel.Tunnel(core.log)
+    vpn.uplink = (1, "192.0.2.1")
+    side = tunnel.Side("home", "Основной")
+    vpn.sides.append(side)
+    first, next_profile = [vless.parse_link(_link(uuid)) for uuid in (UUID1, UUID2)]
+    side.source = ("first", vless.fingerprint(first))
+    out = vless.to_outbound(first, "out")
+    out["server"] = "203.0.113.1"
+    monkeypatch.setattr(paths, "RUN", str(tmp_path))
+    buildconfig.write_json(buildconfig.side_json(side.tid), {"outbounds": [out]})
+    monkeypatch.setattr(vpn, "_link", lambda *_: {"port": 1})
+    monkeypatch.setattr(vpn, "open_log", lambda *_: (tmp_path / "side.log").open("a"))
+    monkeypatch.setattr(vpn, "_spawn", lambda *_: (types.SimpleNamespace(poll=lambda: None), ""))
+    monkeypatch.setattr(vpn, "_select", lambda *_: True)
+    monkeypatch.setattr(tunnel, "_end", lambda *_: None)
+
+    try:
+        assert vpn._start_side(side) == ""
+        side.source = ("next", vless.fingerprint(next_profile))
+        assert core._side_with_profile(first) == side.tid
+        assert core._side_with_profile(next_profile) is None
+
+        assert vpn.restart_side(side) == ""
+        assert core._side_with_profile(first) is None
+        assert core._side_with_profile(next_profile) == side.tid
+    finally:
+        vpn._stop_side(side)
 
 
 def _reality(sid="a1b2"):
@@ -1352,6 +1383,9 @@ def test_статус_показывает_профиль_вместо_файл�
     added = core.handle("add-link", {"link": _link()}, True)
     monkeypatch.setattr(core, "_singbox_version", lambda: "")
     monkeypatch.setattr(core, "_last_results", lambda *_a: {})
+    loads = []
+    load = subscriptions.load
+    monkeypatch.setattr(subscriptions, "load", lambda: loads.append(True) or load())
 
     status = core._status()
 
@@ -1362,6 +1396,7 @@ def test_статус_показывает_профиль_вместо_файл�
     assert tunnel["full"] is True
     assert tunnel["awg"] == {added["profile"]: False}
     assert status["main_v6"] is False
+    assert len(loads) == 1
 
 
 def test_чтение_конфига_vless_отдаёт_каноническую_ссылку():

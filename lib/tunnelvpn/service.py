@@ -60,6 +60,7 @@ CONF_OPS = frozenset({
     "set-kill-switch", "remove-subscription", "remove-profile",
     "dedupe-subscriptions", "set-allow-private"})
 JOBS_KEPT = 20
+VLESS_TEST_WORKERS = 4
 AUTO_TRIES = 8
 AUTO_CANDIDATES = 2
 AUTO_BUDGET = 60.0
@@ -767,7 +768,18 @@ class Core:
         # есть ли что терять при удалении. full — у выбранного конфига 0.0.0.0/0:
         # такой туннель «по списку» можно вернуть в основной (move-config).
         # awg — бейдж WG/AWG у каждого конфига, запасные тоже.
-        in_use = self._in_use(data)
+        profiles = []
+        if any(t.get("proto") == "vless" for t in data["tunnels"]):
+            try:
+                profiles = subscriptions.list_profiles()
+            except (OSError, ValueError):
+                pass
+        names = {p["id"]: p["name"] for p in profiles}
+        profile_stamps = {p["id"]: p["fingerprint"] for p in profiles}
+        profile_ids = list(names)
+        confs_by_id = {t["id"]: profile_ids if t.get("proto") == "vless"
+                       else tunnels.list_confs(t["id"]) for t in data["tunnels"]}
+        in_use = self._in_use(data, confs_by_id)
         main = tunnels.main_on(data)
         st["main_v6"] = bool(main) and _conf_facts(
             main["id"], in_use[main["id"]], main.get("proto", "wg"))["v6"]
@@ -787,24 +799,14 @@ class Core:
                           "awg": {c: _conf_facts(t["id"], c,
                                                  t.get("proto", "wg"))["awg"]
                                   for c in confs}}
-                         for t in data["tunnels"]
-                         for confs in [tunnels.list_confs(
-                             t["id"], t.get("proto", "wg"))]]
-        profile_stamps = {}
-        if any(t.get("proto") == "vless" for t in st["tunnels"]):
-            try:
-                profiles = subscriptions.list_profiles()
-            except (OSError, ValueError):
-                profiles = []
-            names = {p["id"]: p["name"] for p in profiles}
-            profile_stamps = {p["id"]: p["fingerprint"] for p in profiles}
-            for t in st["tunnels"]:
-                if t.get("proto") == "vless":
-                    t["names"] = {c: names.get(c, c) for c in t["confs"]}
+                          for t in data["tunnels"]
+                          for confs in [confs_by_id[t["id"]]]]
         # Итог проверки каждого туннеля; checking — как у сторон: туннель
         # проверен раньше соседей, его кружок уже свежий.
-        last = self._last_results(data)
+        last = self._last_results(data, in_use, profile_stamps)
         for t in st["tunnels"]:
+            if t["proto"] == "vless":
+                t["names"] = names
             c = checks.get(t["id"]) or {}
             seq = c.get("seq", 0)
             fresh = (c.get("gen") == st["route_gen"]
@@ -905,21 +907,23 @@ class Core:
         except (OSError, ValueError):
             return None
 
-    def _in_use(self, data=None):
+    def _in_use(self, data=None, confs_by_id=None):
         """{id: имя} конфигов каждого туннеля, с которыми соберётся
         включение; имя '' — не выбран. Как tunnels.active_conf: без выбора
         единственный конфиг и есть активный."""
         data = data if data is not None else self._tunnels()
         out = {}
         for t in data["tunnels"]:
-            if t.get("proto") == "vless":
+            if confs_by_id is not None:
+                confs = confs_by_id[t["id"]]
+            elif t.get("proto") == "vless":
                 confs = tunnels.list_confs(t["id"], "vless")
             else:
                 confs = tunnels.list_confs(t["id"])
             out[t["id"]] = t["active"] or (confs[0] if len(confs) == 1 else "")
         return out
 
-    def _last_results(self, data=None):
+    def _last_results(self, data=None, in_use=None, profile_stamps=None):
         """{id: 'up'|'error'|''} — прошлый итог файлов, что лежат сейчас."""
         try:
             with open(LAST_CHECK_FILE, encoding="utf-8") as fh:
@@ -927,12 +931,17 @@ class Core:
         except (OSError, ValueError):
             saved = {}
         out = {}
-        for tid, name in self._in_use(data).items():
+        if in_use is None:
+            in_use = self._in_use(data)
+        for tid, name in in_use.items():
             rec = saved.get(tid) or {}
-            fresh = (name and rec.get("name") == name
-                     and rec.get("stamp") == self._conf_stamp(
-                         tid, name, self._proto_of(data, tid)))
-            out[tid] = rec.get("result", "") if fresh else ""
+            if not name or rec.get("name") != name:
+                out[tid] = ""
+                continue
+            proto = self._proto_of(data, tid)
+            stamp = (profile_stamps.get(name) if proto == "vless" and profile_stamps is not None
+                     else self._conf_stamp(tid, name, proto))
+            out[tid] = rec.get("result", "") if rec.get("stamp") == stamp else ""
         return out
 
     def _last_up_here(self, t, name):
@@ -1009,11 +1018,14 @@ class Core:
     def _note_test(self, key, **rec):
         """Запись проверки key: новым словарём, прежний итог — если файл тот же."""
         with self._tests_lock:
-            old = self._conf_checks.get(key) or {}
-            if old and old.get("stamp") != rec.get("stamp") and not rec.get("checking"):
-                return
-            base = old if old.get("stamp") == rec.get("stamp") else {}
-            self._conf_checks = {**self._conf_checks, key: {**base, **rec}}
+            self._note_test_locked(key, **rec)
+
+    def _note_test_locked(self, key, **rec):
+        old = self._conf_checks.get(key) or {}
+        if old and old.get("stamp") != rec.get("stamp") and not rec.get("checking"):
+            return
+        base = old if old.get("stamp") == rec.get("stamp") else {}
+        self._conf_checks = {**self._conf_checks, key: {**base, **rec}}
 
     def _test_active(self, tunnel):
         """В фоне проверяет конфиг, с которым туннель соберётся на включении."""
@@ -1041,51 +1053,59 @@ class Core:
                                  f" {name} в туннеле «{t['name']}»")
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-        key = (t["id"], name)
-        stamp = self._conf_stamp(*key, proto)
         if not wait:
-            self._note_test(key, stamp=stamp, checking=True, queued=True)
             self._queue_test(t, name, swap)
             return {"ok": True}
+        key = (t["id"], name)
+        stamp = self._conf_stamp(*key, proto)
         self._note_test(key, stamp=stamp, checking=True)
         return {"ok": True, "test": self._finish_test(t, name, settle=True)}
 
     def _queue_test(self, t, name, swap=0.0):
         tid = t["id"]
+        proto = t.get("proto", "wg")
+        vless = proto == "vless"
+        queue_id = None if vless else tid
         live = bool(self._swap_from(tid, name))
+        key = (tid, name)
+        stamp = self._conf_stamp(*key, proto)
         job = (t, name, swap)
         with self._tests_lock:
-            q = self._test_queues.setdefault(tid, collections.deque())
+            q = self._test_queues.setdefault(queue_id, collections.deque())
+            if not swap and (key in self._test_busy
+                             or any((owner["id"], other) == key for owner, other, _ in q)):
+                return
+            self._note_test_locked(key, stamp=stamp, checking=True, queued=True)
             if swap:
                 q.appendleft(job)
-            elif ((tid, name) in self._test_busy
-                  or any(queued[1] == name for queued in q)):
-                return
             elif live:
-                self._test_busy.add((tid, name))
+                self._test_busy.add(key)
                 threading.Thread(target=self._test_job, args=(t, name),
                                  daemon=True).start()
                 return
             else:
                 q.append(job)
-            worker = self._test_workers.get(tid)
-            if worker is None or not worker.is_alive():
-                worker = threading.Thread(target=self._test_worker, args=(tid,),
+            workers = self._test_workers.get(queue_id, 0)
+            if workers < (VLESS_TEST_WORKERS if vless else 1):
+                worker = threading.Thread(target=self._test_worker, args=(queue_id,),
                                           daemon=True)
-                self._test_workers[tid] = worker
+                self._test_workers[queue_id] = workers + 1
                 worker.start()
 
-    def _test_worker(self, tid):
+    def _test_worker(self, queue_id):
         while True:
             with self._tests_lock:
-                q = self._test_queues.get(tid)
+                q = self._test_queues.get(queue_id)
                 if not q:
-                    self._test_queues.pop(tid, None)
-                    if self._test_workers.get(tid) is threading.current_thread():
-                        del self._test_workers[tid]
+                    self._test_queues.pop(queue_id, None)
+                    workers = self._test_workers[queue_id] - 1
+                    if workers:
+                        self._test_workers[queue_id] = workers
+                    else:
+                        del self._test_workers[queue_id]
                     return
                 t, name, swap = q.popleft()
-                self._test_busy.add((tid, name))
+                self._test_busy.add((t["id"], name))
             while self.busy:
                 time.sleep(probe.SETTLE_PAUSE)
             self._test_job(t, name, swap)
@@ -1094,10 +1114,10 @@ class Core:
         key = (t["id"], name)
         with self._tests_lock:
             self._test_busy.add(key)
-        self._note_test(key, stamp=self._conf_stamp(t["id"], name,
-                                                   t.get("proto", "wg")),
-                        checking=True, queued=False)
         try:
+            self._note_test(key, stamp=self._conf_stamp(t["id"], name,
+                                                       t.get("proto", "wg")),
+                            checking=True, queued=False)
             self._finish_test(t, name, swap=swap, settle=True)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"!! проверка {name} упала: {exc!r}")
@@ -1239,35 +1259,24 @@ class Core:
             return running
         v = proxy.fields(profile)
         self.log(what + f"временный sing-box, {profile['proto']} {v['server']}:{v['server_port']}")
-        with self._test_slot(t, profile, what, alone) as running:
-            if running is not None:
-                return running
-            if settle:
-                self._await_settled(t["id"])
-            running = self._test_running(t, profile, what, alone)
-            if running is not None:
-                return running
-            with self.tunnel.trial_vless(t["id"], profile) as (link, err):
-                if err:
-                    return "error", err
-                return probe.trial_check(link, True, "", "")
+        if settle:
+            self._await_settled(t["id"])
+        running = self._test_running(t, profile, what, alone)
+        if running is not None:
+            return running
+        with self.tunnel.trial_vless(t["id"], profile) as (link, err):
+            if err:
+                return "error", err
+            return probe.trial_check(link, True, "", "")
 
     def _side_with_profile(self, profile):
         if self.tunnel.uplink is None:
             return None
         mark = proxy.fingerprint(profile)
         for side in self.tunnel.sides:
-            if not side.alive():
-                continue
-            cfg = buildconfig.read_json(buildconfig.side_json(side.tid))
-            for ob in cfg.get("outbounds") or []:
-                if ob.get("type") not in proxy.OUTBOUND_TYPES:
-                    continue
-                try:
-                    if proxy.fingerprint(proxy.from_outbound(ob)) == mark:
-                        return side.tid
-                except ValueError:
-                    continue
+            source = side.running_source
+            if source and len(source) == 2 and source[1] == mark and side.alive():
+                return side.tid
         return None
 
     _singbox_cached = None

@@ -285,6 +285,7 @@ def _usable_peer_ip(ip):
 PEER_IP_TTL = 300.0
 # Удачные адреса этой сети: имя → (индекс интерфейса, шлюз, VPN, адрес, когда).
 _peer_cache = {}
+_peer_cache_lock = threading.Lock()
 
 
 def _peer_net(net_dns):
@@ -293,7 +294,8 @@ def _peer_net(net_dns):
 
 
 def _cached_peer(name, key):
-    rec = _peer_cache.get(name)
+    with _peer_cache_lock:
+        rec = _peer_cache.get(name)
     if rec is None or rec[:3] != key:
         return ""
     if time.monotonic() - rec[4] > PEER_IP_TTL:
@@ -321,18 +323,20 @@ def _remember_peer_ip(name, ip, key=None):
     """Запоминает удачный адрес. Не вышло записать — не беда, сборка важнее."""
     if not _usable_peer_ip(ip):
         return
-    _peer_cache[name] = (*(key or _peer_net(False)), ip, time.monotonic())
-    known = _known_peer_ips()
-    if known.get(name) == ip:
-        return
-    known[name] = ip
-    tmp = paths.PEER_IPS_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(known, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, paths.PEER_IPS_FILE)
-    except OSError:
-        pass
+    key = key or _peer_net(False)
+    with _peer_cache_lock:
+        _peer_cache[name] = (*key, ip, time.monotonic())
+        known = _known_peer_ips()
+        if known.get(name) == ip:
+            return
+        known[name] = ip
+        tmp = paths.PEER_IPS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(known, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, paths.PEER_IPS_FILE)
+        except OSError:
+            pass
 
 
 def resolve_peer(name, tag, log=print, net_dns=None):
@@ -1608,7 +1612,7 @@ def _remove(path):
         pass
 
 
-def main(log=print, check_running=True):
+def main(log=print, check_running=True, sources_snapshot=None):
     """Собирает state\\run\\config.json и боковые. [(id, имя)] собранных туннелей.
 
     check_running=False — без отказа «уже работает»: включение (Tunnel.start)
@@ -1633,7 +1637,7 @@ def main(log=print, check_running=True):
         side_path = lambda tid: f"{stem}.{tid}.json"
         set_path = lambda tag: f"{stem}.{tag}.json"
 
-    data, confs = sources()
+    data, confs = sources() if sources_snapshot is None else sources_snapshot
     # DNS туннелей прошлой сборки — заглушкам (build).
     built = build(data, confs, out_path, side_path, log, set_path,
                   dns=tunnel_dns(read_json(out_path)))

@@ -125,7 +125,7 @@ class FakeBuild:
     def __init__(self):
         self.on_main = lambda: None
 
-    def main(self, log=print, check_running=True):
+    def main(self, log=print, check_running=True, sources_snapshot=None):
         self.on_main()
         self.check_running = check_running
         return BUILT
@@ -323,6 +323,17 @@ def test_отмена_посреди_включения_не_запускает_
     assert tun.start() == tunnel.CANCELLED
 
     assert seen["checked"] == [] and seen["started"] == []
+
+
+def test_смена_выбора_во_время_сборки_не_меняет_метку_запущенного_конфига(env):
+    tun, build, _seen = env
+    expected = tunnel._conf_stamp(tunnels.conf_path("home", "nl-1"))
+    build.on_main = lambda: _use("home", "nl-2")
+
+    assert tun.start() == ""
+
+    assert _active("home") == "nl-2"
+    assert _side(tun, "home").running_source == expected
 
 
 def test_медленная_сеть_не_держит_включение(env, monkeypatch):
