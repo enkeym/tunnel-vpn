@@ -6,6 +6,7 @@
 службы: следующий запуск снимет прокси, если он всё ещё наш.
 """
 
+import base64
 import ctypes
 import json
 import os
@@ -19,6 +20,7 @@ SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 LOCAL = ("<local>", "localhost", "127.*", "10.*", "172.16.*",
          "192.168.*", "169.254.*")
 NAMES = ("ProxyEnable", "ProxyServer", "ProxyOverride")
+BLOBS = ("DefaultConnectionSettings", "SavedLegacySettings")
 SETTINGS_CHANGED = 39
 REFRESH = 37
 LOCK = threading.Lock()
@@ -116,6 +118,40 @@ def _write(values, hive=None):
                 reg.SetValueEx(key, name, 0, reg.REG_SZ, str(values[name]))
 
 
+def _read_blobs(hive=None):
+    reg = _reg()
+    root, path = hive or _hive()
+    try:
+        key = reg.OpenKey(root, path, 0, reg.KEY_READ)
+    except FileNotFoundError:
+        return {}
+    with key:
+        out = {}
+        for name in BLOBS:
+            try:
+                raw = reg.QueryValueEx(key, name)[0]
+            except FileNotFoundError:
+                continue
+            if isinstance(raw, (bytes, bytearray)):
+                out[name] = base64.b64encode(bytes(raw)).decode("ascii")
+    return out
+
+
+def _write_blobs(blobs, hive=None):
+    reg = _reg()
+    root, path = hive or _hive()
+    with reg.CreateKeyEx(root, path, 0, reg.KEY_SET_VALUE) as key:
+        for name in BLOBS:
+            if name not in blobs:
+                try:
+                    reg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+            else:
+                reg.SetValueEx(key, name, 0, reg.REG_BINARY,
+                               base64.b64decode(blobs[name]))
+
+
 def _load():
     try:
         with open(paths.PROXY_JSON, encoding="utf-8") as fh:
@@ -179,12 +215,15 @@ def apply(port, override_text=None):
         hive = _hive(sid)
         mark = _load() or {}
         entries = dict(mark.get("entries") or {})
-        saved = (entries.get(sid) or {}).get("saved")
+        entry = entries.get(sid) or {}
+        saved = entry.get("saved")
+        blobs = entry.get("blobs")
         if saved is None:
             saved = _read(hive)
-        entries[sid] = {"server": server, "saved": saved}
+            blobs = _read_blobs(hive)
+        entries[sid] = {"server": server, "saved": saved, "blobs": blobs}
         _save({"server": server, "port": port, "sid": sid,
-               "saved": saved, "entries": entries})
+               "saved": saved, "blobs": blobs, "entries": entries})
         _write({"ProxyEnable": 1, "ProxyServer": server,
                 "ProxyOverride": text}, hive)
     notify()
@@ -195,24 +234,31 @@ def restore():
     pending = False
     with LOCK:
         mark = _load()
-        if not mark:
+        if not mark or not mark.get("server"):
             return False
         entries = mark.get("entries")
         if entries is None:
             sid = mark["sid"] if "sid" in mark else None
             entries = {sid: {"server": mark.get("server"),
-                             "saved": mark.get("saved") or {}}}
+                             "saved": mark.get("saved") or {},
+                             "blobs": mark.get("blobs")}}
         for sid, entry in entries.items():
             try:
                 hive = _hive(sid)
                 if (entry.get("server")
                         and _read(hive).get("ProxyServer") == entry["server"]):
                     _write(entry.get("saved") or {}, hive)
+                    if entry.get("blobs") is not None:
+                        _write_blobs(entry.get("blobs") or {}, hive)
                     restored = True
             except OSError:
                 pending = True
         if not pending:
-            _drop()
+            port = mark.get("port")
+            if isinstance(port, int) and 0 < port < 65536:
+                _save({"port": port})
+            else:
+                _drop()
     if restored:
         notify()
     return restored
@@ -235,7 +281,8 @@ def applied():
 
 
 def mark():
-    return _load() or {}
+    data = _load() or {}
+    return data if data.get("server") else {}
 
 
 def port():
