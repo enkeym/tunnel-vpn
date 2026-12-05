@@ -181,8 +181,6 @@ def env(monkeypatch, tmp_path):
         monkeypatch.setattr(paths, name, str(f))
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({
-        "inbounds": [{"type": "mixed", "tag": buildconfig.PROXY_IN,
-                      "listen": "127.0.0.1", "listen_port": 1090}],
         "outbounds": [{"type": "selector", "tag": buildconfig.OUT_TAG,
                        "outbounds": [HOME_VIA, buildconfig.DIRECT_TAG],
                        "default": HOME_VIA},
@@ -198,7 +196,6 @@ def env(monkeypatch, tmp_path):
         with open(buildconfig.side_json(tid), "w", encoding="utf-8") as fh:
             json.dump(_side_cfg(ip, port), fh)
     monkeypatch.setattr(paths, "OWNED_FILE", str(tmp_path / "owned"))
-    monkeypatch.setattr(paths, "PROXY_JSON", str(tmp_path / "proxy.json"))
     monkeypatch.setattr(paths, "REAL_IP_FILE", str(tmp_path / "real-ip"))
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -1709,85 +1706,3 @@ def test_без_clash_api_выход_не_переключается(env, monkey
 
     assert tun.set_out(buildconfig.DIRECT_TAG) is False
     assert tun.out_now() == ""
-
-
-class FakeSysproxy:
-    def __init__(self):
-        self.marked = None
-        self.applied = []
-        self.domains = None
-        self.restored = 0
-
-    def mark(self):
-        return self.marked
-
-    def port(self):
-        return self.marked["port"] if self.marked else None
-
-    def override(self, domains):
-        self.domains = list(domains)
-        return "override"
-
-    def apply(self, port, override=None):
-        self.applied.append((port, override))
-        self.marked = {"port": port, "server": f"127.0.0.1:{port}"}
-
-    def restore(self):
-        self.restored += 1
-        was = self.marked
-        self.marked = None
-        return bool(was)
-
-
-def _proxy(env, monkeypatch):
-    tun, _build, seen = env
-    data = tunnels.load()
-    data["net_mode"] = "proxy"
-    tunnels.save(data)
-    fake = FakeSysproxy()
-    monkeypatch.setattr(tunnel, "sysproxy", fake)
-    seen["net"].tun_mode = False
-    return tun, seen, fake
-
-
-def test_proxy_режим_ставит_прокси_без_маршрутов(env, monkeypatch):
-    tun, seen, fake = _proxy(env, monkeypatch)
-    calls = []
-    monkeypatch.setattr(tunnel.killguard, "apply", lambda *a: calls.append(a))
-
-    assert tun.start() == ""
-
-    assert tun.net_mode == "proxy"
-    assert fake.applied == [(1090, "override")]
-    assert tun.proxy == "127.0.0.1:1090"
-    assert seen["net"].added == []
-    assert tun.uplink == (18, "192.168.0.1")
-    assert calls == []
-
-
-def test_proxy_режим_снимает_прокси_при_остановке(env, monkeypatch):
-    tun, _seen, fake = _proxy(env, monkeypatch)
-    assert tun.start() == ""
-
-    tun.stop()
-
-    assert fake.restored == 1
-    assert tun.proxy == ""
-
-
-def test_отметка_прокси_считается_следом(env, monkeypatch):
-    tun, _seen, fake = _proxy(env, monkeypatch)
-    fake.marked = {"port": 1090, "server": "127.0.0.1:1090"}
-
-    assert tun.leftovers() is True
-
-
-def test_прокси_вход_не_открылся(env, monkeypatch):
-    tun, seen, fake = _proxy(env, monkeypatch)
-    seen["socks_open"] = False
-    monkeypatch.setattr(tunnel, "PROXY_WAIT", 0.3)
-
-    err = tun.start()
-
-    assert "прокси-вход" in err
-    assert fake.applied == []

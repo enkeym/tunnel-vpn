@@ -28,14 +28,6 @@ paths:
   `lib/tunnelvpn/ui/js/settings.js` (`=== 'debug'`).
 - `kill_switch` — `lib/tunnelvpn/service.py:_status` (из `tunnels.json`) → переключатель «Kill-switch» в
   `lib/tunnelvpn/ui/js/settings.js:paintDebug`, строка `kill-switch:` в `lib/tunnelvpn/cli.py:status_lines`.
-  В proxy-режиме переключатель неактивен (`paintDebug` получает `off` по `net_mode`).
-- `net_mode` — `lib/tunnelvpn/service.py:_status` (`tun`|`proxy`, по умолчанию `tun`; пишет `probe.probe_fast` из
-  `tunnels.json`) → переключатель «Системный прокси вместо TUN» в `settings.js:paintNet`; в proxy —
-  `kill_switch` неактивен, в «Сейчас подключено» показывается `proxy`.
-- `proxy` — адрес mixed-входа `127.0.0.1:<порт>` в proxy-режиме, `""` в tun. Источник — `probe._proxy_alive`
-  (`state\run\proxy.json` → `sysproxy.port`, проверка `sysproxy.port_open` и `sysproxy.applied`); формула `up` — `probe.is_up`:
-  `proxy_open` вместо `tun and r_low`. Читают `_status`, `probe.probe_slow` (проверки через прокси) и
-  `settings.js`.
 - `last` — `lib/tunnelvpn/service.py:_last_results` (`{id: итог}`, файл `last-check.json` по id туннеля,
   пишет `_remember_check` из `st["tunnels"][i]["check"]`) → `st["tunnels"][i]["last"]` →
   `lib/tunnelvpn/tray.py:_conf_colors` и `lib/tunnelvpn/ui/js/cards.js:cardState` («раньше работал»); старый `st["last"]` по

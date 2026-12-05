@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -28,7 +29,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import buildconfig, killguard, paths, probe, proxy, sysproxy, tunnels, winnet
+from . import buildconfig, killguard, paths, probe, proxy, tunnels, winnet
 
 KEEP_LOGS = 10
 PROXY_CHECK_WORKERS = 16
@@ -47,9 +48,6 @@ HALVES = ("0.0.0.0/1", "128.0.0.0/1")
 # Сколько ждём маршруты sing-box на tun после появления его адреса: ставит он
 # их следом, и половинки, добитые раньше, накрыли бы пиров поверх дробных.
 TUN_ROUTE_WAIT = 3
-
-# Сколько ждём mixed-вход системного прокси: обычно он открывается сразу.
-PROXY_WAIT = 30
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -188,9 +186,6 @@ class Tunnel:
         # их с текущим аплинком и при смене сети переподключается.
         self.uplink = None
         self.start_route = ""
-        # tun или proxy: в proxy системный прокси на loopback вместо tun.
-        self.net_mode = "tun"
-        self.proxy = ""
         # Пир → [сколько проверок (trial) держат поставленный ими
         # host-маршрут, его шлюз]: у двух туннелей бывает один сервер, и закончившая первой сняла бы
         # маршрут из-под второй — её пакеты ушли бы в tun.
@@ -384,8 +379,6 @@ class Tunnel:
             data = tunnels.load()
         except ValueError as exc:
             return str(exc)
-        self.net_mode = data.get("net_mode", "tun")
-        proxy_mode = self.net_mode == "proxy"
         main = tunnels.main_tunnel(data)
         if profile:
             # Имя приходит через канал — сравниваем со списком, а не склеиваем
@@ -397,15 +390,9 @@ class Tunnel:
             if profile not in tunnels.list_confs(main["id"], main.get("proto", "wg")):
                 return f"нет профиля «{profile}» у туннеля «{main['name']}»"
         want = profile or (main["active"] if main else "")
-        if proxy_mode:
-            port = sysproxy.port()
-            running = (self.proc is not None and self.proc.poll() is None
-                       and want == self.profile and port is not None
-                       and _port_open(port))
-        else:
-            running = (self.proc is not None and self.proc.poll() is None
-                       and want == self.profile
-                       and winnet.tun_index(paths.TUN_IP) is not None)
+        running = (self.proc is not None and self.proc.poll() is None
+                   and want == self.profile
+                   and winnet.tun_index(paths.TUN_IP) is not None)
         route, _idx, _gw = winnet.route_status()
         if not running and route == winnet.ROUTE_FAILED:
             self.start_route = winnet.ROUTE_FAILED
@@ -421,13 +408,12 @@ class Tunnel:
         fetch.start()
         fetch_deadline = time.time() + REAL_IP_WAIT
         fetch.join(max(0.0, fetch_deadline - time.time()))
-        if not proxy_mode:
-            try:
-                with tunnels.LOCK:
-                    killguard.apply(tunnels.load(), winnet.tun_index(paths.TUN_IP))
-            except OSError as exc:
-                self.log(f"!! системный kill-switch не установлен: {exc}")
-                return "Не удалось установить системную блокировку трафика"
+        try:
+            with tunnels.LOCK:
+                killguard.apply(tunnels.load(), winnet.tun_index(paths.TUN_IP))
+        except OSError as exc:
+            self.log(f"!! системный kill-switch не установлен: {exc}")
+            return "Не удалось установить системную блокировку трафика"
 
         # Уже работает: второе «Включить» (двойной клик по значку, окно и
         # трей разом) раньше принимало свой же живой туннель за следы
@@ -473,7 +459,7 @@ class Tunnel:
 
         if not os.path.isfile(paths.SINGBOX):
             return f"нет {paths.SINGBOX} — переустановите приложение"
-        if not proxy_mode and not os.path.isfile(paths.WINTUN):
+        if not os.path.isfile(paths.WINTUN):
             return (f"нет {paths.WINTUN}: без wintun.dll sing-box не создаст "
                     f"сетевой адаптер")
 
@@ -492,9 +478,6 @@ class Tunnel:
         self.profile = want
         main_cfg = buildconfig.read_json(paths.CONFIG_JSON)
         self.main_id = buildconfig.main_id(main_cfg)
-        proxy_port = next((ib.get("listen_port")
-                           for ib in main_cfg.get("inbounds", [])
-                           if ib.get("tag") == buildconfig.PROXY_IN), None)
         self.sides = [Side(tid, name) for tid, name in built]
         stamps = _stamps()
         for side in self.sides:
@@ -536,8 +519,8 @@ class Tunnel:
             self.log(f"!! IPv6 заблокировать не вышло: {winnet.last_error or 'без причины'}")
 
         peers_at = time.monotonic()
-        peers = [] if proxy_mode else self._peer_ips([side.tid for side in self.sides])
-        if not proxy_mode and not peers:
+        peers = self._peer_ips([side.tid for side in self.sides])
+        if not peers:
             return "не определить адреса пиров — прерываю, иначе будет петля"
         self.log(f"· фаза «адреса пиров»: {time.monotonic() - peers_at:.1f} с")
         if peers:
@@ -599,39 +582,6 @@ class Tunnel:
         )
 
         tun_idx = None
-        if proxy_mode:
-            if not proxy_port:
-                self.stop()
-                return "в конфиге нет входа системного прокси"
-            proxy_at = time.monotonic()
-            deadline = time.time() + PROXY_WAIT
-            while time.time() < deadline:
-                if self.cancel.wait(0.25):
-                    return CANCELLED
-                if self.proc.poll() is not None:
-                    for side in self.sides:
-                        self._stop_side(side)
-                    return (f"sing-box упал на старте (pid {self.proc.pid}): "
-                            f"{_fatal_line(log_path, self.log_start[1])}")
-                if _port_open(proxy_port):
-                    break
-            else:
-                self.stop()
-                return "прокси-вход не открылся за 30с"
-            self.log(f"· фаза «прокси»: {time.monotonic() - proxy_at:.1f} с")
-            self.proxy = f"127.0.0.1:{proxy_port}"
-            ex_domains = (buildconfig.split_entries(main["exclude"], False)[1]
-                          if main else [])
-            try:
-                sysproxy.apply(proxy_port, sysproxy.override(ex_domains))
-            except OSError as exc:
-                self.stop()
-                return f"системный прокси не включить: {exc}"
-            self.log(f"→ системный прокси: {self.proxy}")
-            self._keep_awake(True)
-            self.uplink = (up_idx, gw)
-            self.log("→ работает")
-            return ""
         tun_at = time.monotonic()
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -1501,8 +1451,6 @@ class Tunnel:
 
     def leftovers(self):
         """Есть ли следы прошлого запуска: журнал, живой процесс или наш tun."""
-        if sysproxy.mark():
-            return True
         if os.path.exists(paths.OWNED_FILE) and os.path.getsize(paths.OWNED_FILE):
             return True
         if self._strays():
@@ -1519,13 +1467,6 @@ class Tunnel:
         до конца.
         """
         self.uplink = None
-        if self.proxy or sysproxy.mark():
-            try:
-                if sysproxy.restore():
-                    self.log("→ системный прокси снят")
-            except OSError as exc:
-                self.log(f"!! системный прокси не снять: {exc}")
-        self.proxy = ""
         self._keep_awake(False)
 
         # Индекс tun поднимаем из журнала до того, как начнём его разбирать:
@@ -1762,7 +1703,11 @@ def _api_link(main_cfg):
 
 def _port_open(port):
     """Принимает ли кто-то TCP на этом порту loopback."""
-    return sysproxy.port_open(port)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 def _end(proc):

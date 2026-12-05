@@ -25,11 +25,6 @@ paths:
   `tunnel.start` не готовит; `SB_CORP_*`, `SB_STACK` — по-прежнему переменные окружения службы.
 - `log_level` из `tunnels.json` → `"log"` конфига sing-box. Уровень выше `info` глушит строки, которые
   читает `lib/tunnelvpn/service.py:_read_log` (`DEAD_RE`, статистика адресов).
-- `net_mode` из `tunnels.json` (`tun` по умолчанию): `assemble` собирает либо прежний `tun-in` со
-  `strict_route`, `route_exclude_address` пиров и `PEER_DNS_IN`, либо один `mixed` на `127.0.0.1`
-  (`buildconfig.PROXY_IN`, порт — `buildconfig.proxy_port` из `state\run\proxy.json`, иначе свободный).
-  В proxy-режиме нет правил `PEER_DNS_IN`/`hijack-dns`, маршрутов к пирам, NRPT и kill-switch; системный
-  прокси и его снятие — `lib/tunnelvpn/sysproxy.py` (см. `lib/tunnelvpn/tunnel.py:start/stop`).
 - Публичный DNS — `buildconfig.dns_section` с `buildconfig.public_dns_type()`: `https` (DoH, `detour` в
   `OUT_TAG`) пока нет `state\run\dns-fallback`, иначе `tcp` 53. Отметку ставит
   `lib/tunnelvpn/service.py:_dns_fallback` после двух подтверждённых отказов DNS при живом выходе и

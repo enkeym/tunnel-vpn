@@ -26,7 +26,7 @@ import threading
 import time
 
 from . import (buildconfig, exports, forwardproxy, gateway, ipc, killguard,
-               paths, probe, proxy, routelist, subscriptions, sysproxy, tunnel,
+               paths, probe, proxy, routelist, subscriptions, tunnel,
                tunnels, winnet)
 
 AUTOSTART_FILE = os.path.join(paths.STATE, "autostart")
@@ -57,7 +57,7 @@ CONF_OPS = frozenset({
     "set-profile", "set-active", "set-enabled", "add-config", "remove-config",
     "remove-configs", "save-config",
     "move-config", "add-tunnel", "set-tunnel", "remove-tunnel", "set-log-level",
-    "set-kill-switch", "set-net-mode", "remove-subscription", "remove-profile",
+    "set-kill-switch", "remove-subscription", "remove-profile",
     "dedupe-subscriptions", "set-allow-private"})
 JOBS_KEPT = 20
 AUTO_TRIES = 8
@@ -130,9 +130,6 @@ def _closed_after(m):
 SILENT_GAP = 30.0
 SILENT_FAST = 8.0
 DNS_FAIL_HITS = 2
-# Сколько кругов сторож ждёт закрытого mixed-входа, прежде чем поднимать VPN
-# заново: сразу после старта пробер ещё не успел увидеть новый режим.
-PROXY_DOWN_ROUNDS = 2
 # Пока выход идёт напрямую, личный проверяем задержкой через его socks не чаще
 # этого: проверка ждёт до 5 с, а круг сторожа — раз в FAST_EVERY.
 BACK_EVERY = 15.0
@@ -404,8 +401,6 @@ class Core:
     _back_wait = 0.0
     _back_forced = {}
     _dns_fast_said = frozenset()
-    # Круги подряд, в которых mixed-вход не принял соединение.
-    _proxy_bad = 0
     _confirm_at = 0.0
     _confirm_ask = 0.0
     _confirm_gen = 0
@@ -464,8 +459,7 @@ class Core:
             data = tunnels.load()
         except ValueError:
             return False
-        return (data.get("net_mode") != "proxy"
-                and killguard.enabled(data)
+        return (killguard.enabled(data)
                 and any(t["enabled"]
                         and tunnels.list_confs(t["id"], t.get("proto", "wg"))
                         for t in data["tunnels"]))
@@ -507,7 +501,6 @@ class Core:
         # Запасного пути через PowerShell нет: каждый отказ WMI и COM — в журнал.
         winnet.on_error = lambda msg: self.log(f"!! {msg}")
         self._migrate()
-        self._restore_proxy()
         threading.Thread(target=self.prober.run, daemon=True).start()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         threading.Thread(target=self._watch, daemon=True).start()
@@ -670,8 +663,6 @@ class Core:
         if op == "set-kill-switch":
             # Строго True/False, как on у set-enabled.
             return self._set_kill_switch(payload.get("on"))
-        if op == "set-net-mode":
-            return self._set_net_mode(payload.get("mode", ""))
         if op == "add-link":
             return self._add_link(payload.get("link", ""), tid,
                                   payload.get("place", ""))
@@ -759,8 +750,6 @@ class Core:
         st["route_gen"] = self.prober.route_gen()
         st["rev"] = rev
         st["up"] = probe.is_up(st)
-        st["net_mode"] = st.get("net_mode") or "tun"
-        st["proxy"] = st.get("proxy", "")
         st["busy"] = self.busy
         # Идёт ли сетевая проверка — и та, что сама после подъёма туннеля:
         # без этого окно до её ответа показывало «корп молчит».
@@ -1522,7 +1511,6 @@ class Core:
             self._dead_hits = ()
             self._long_hits, self._conn_tid, self._long_said = (), {}, set()
             self._main_tried = frozenset()
-            self._proxy_bad = 0
             self._side_after, self._side_noted = {}, {}
             self._side_said = set()
             self._back_at = 0.0
@@ -1692,23 +1680,10 @@ class Core:
         try:
             with tunnels.LOCK:
                 data = tunnels.load()
-                mode = data.get("net_mode", "tun")
-                if mode == "proxy":
-                    killguard.release()
-                else:
-                    killguard.apply(data, winnet.tun_index(paths.TUN_IP))
+                killguard.apply(data, winnet.tun_index(paths.TUN_IP))
         except (OSError, ValueError) as exc:
             self.log(f"!! системный kill-switch не обновлён: {exc}")
             return {"ok": False, "error": "Не удалось обновить системную блокировку трафика"}
-        # Режим сети держит набор входов (tun или mixed) — на лету его не
-        # сменить: пересобираем конфиг полным перезапуском, как log_level.
-        if mode != self.tunnel.net_mode:
-            self.log(f"→ режим сети: {mode} — перезапускаю VPN")
-            self._human += 1
-            keep_guard = self.tunnel.uplink is not None and mode != "proxy"
-            self._stop_locked()
-            return {**self._start_locked(failover=failover, keep_guard=keep_guard),
-                    "applied": "full"}
         plan = self.tunnel.live_plan()
         # Круг сторожа, начатый до правки, увидел бы перезапускаемый
         # процесс лежащим и перезапустил бы его сам.
@@ -1819,20 +1794,6 @@ class Core:
         except (OSError, ValueError) as exc:
             self.log(f"!! защиту не забыть: {exc}")
 
-    def _restore_proxy(self):
-        """Снять прокси, оставшийся от убитого прошлого запуска.
-
-        Служба пишет отметку до правки реестра и убирает её, только вернув
-        прежние значения. Отметка на старте — значит, вернуть их было некому,
-        а прокси сейчас смотрит в закрытый порт: без этого «интернета нет»
-        пережило бы перезапуск службы.
-        """
-        try:
-            if sysproxy.restore():
-                self.log("→ системный прокси прошлого запуска снят")
-        except Exception as exc:
-            self.log(f"!! системный прокси не снять: {exc}")
-
     def _reset_dns_fallback(self):
         """Снова DoH: сеть сменилась или VPN включают заново.
 
@@ -1854,8 +1815,6 @@ class Core:
         Два отказа подряд уже подтвердила проверка выхода: адрес через туннель
         есть, иначе молчание DNS лечил бы перезапуск, а не смена протокола.
         """
-        if self.tunnel.net_mode == "proxy":
-            return False
         if buildconfig.public_dns_type() != "https":
             return False
         try:
@@ -2001,19 +1960,6 @@ class Core:
             self.log(f"!! sing-box завершился сам (код {proc.returncode}) — "
                      f"поднимаю заново")
             return None, 0, self._reconnect()
-        if self.tunnel.net_mode == "proxy":
-            # tun нет: поднят ли VPN, решает живой mixed-вход. Процесс проверен
-            # выше, порт — пробером (не чаще PROXY_PORT_EVERY).
-            if probe.is_up(st):
-                self._proxy_bad = 0
-            else:
-                self._proxy_bad += 1
-                if self._proxy_bad < PROXY_DOWN_ROUNDS:
-                    return None, 0, retry_at
-                self._proxy_bad = 0
-                self.log("!! прокси-вход не принимает соединения — "
-                         "поднимаю заново")
-                return None, 0, self._reconnect()
         if not cur[1]:
             self._uplink_lost = True
         elif self._uplink_lost:
@@ -2033,9 +1979,8 @@ class Core:
         if cur[1]:
             # Маршрут к пиру — раньше разбора таймаутов: без него пакеты
             # туннеля уходят в tun петлёй, и таймауты не от процесса. На новой
-            # сети маршруты поставит переподключение. В proxy-режиме маршрутов
-            # нет вовсе: там системный прокси.
-            if cur == had and self.tunnel.net_mode != "proxy":
+            # сети маршруты поставит переподключение.
+            if cur == had:
                 self.tunnel.mend_peer_routes()
             # Смену сети после этого всё равно проверяем ниже, счёт её
             # кругов не сбрасываем.
@@ -4604,17 +4549,6 @@ class Core:
         data["log_level"] = level
         return self._save_tunnels(data, f"уровень журнала sing-box: {level}")
 
-    def _set_net_mode(self, mode):
-        if mode not in tunnels.NET_MODES:
-            return {"ok": False, "error": "режим сети: ожидаю tun или proxy"}
-        try:
-            data = tunnels.load()
-        except ValueError as exc:
-            return {"ok": False, "error": str(exc)}
-        data["net_mode"] = mode
-        return self._save_tunnels(
-            data, f"режим сети: {'системный прокси' if mode == 'proxy' else 'TUN'}")
-
     def _set_kill_switch(self, on):
         if not isinstance(on, bool):
             return {"ok": False, "error": "kill-switch: ожидаю true или false"}
@@ -4623,18 +4557,14 @@ class Core:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         data["kill_switch"] = on
-        proxy = data.get("net_mode") == "proxy"
         proc = self.tunnel.proc
-        if on and not proxy and proc is not None and proc.poll() is None:
+        if on and proc is not None and proc.poll() is None:
             try:
                 killguard.apply(data, winnet.tun_index(paths.TUN_IP))
             except OSError as exc:
                 self.log(f"!! системный kill-switch не изменён: {exc}")
                 return {"ok": False, "error": "Не удалось изменить системную блокировку трафика"}
         reply = self._save_tunnels(data, f"kill-switch {'включён' if on else 'выключен'}")
-        # В proxy-режиме tun нет: блокировать нечего, значение только помнится.
-        if proxy:
-            return reply
         if reply["ok"] and not on:
             try:
                 killguard.apply(data, winnet.tun_index(paths.TUN_IP))

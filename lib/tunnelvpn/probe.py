@@ -27,7 +27,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import buildconfig, paths, settings, sysproxy, tunnels, winnet
+from . import buildconfig, paths, settings, tunnels, winnet
 
 # Быстрый опрос — несколько WMI-запросов по 10–20 мс (см. winnet). Пока они
 # шли через запуск PowerShell, цикл стоил секунды и приходилось реже.
@@ -62,9 +62,6 @@ DNS_NO_ADDR = "без адреса"
 TUN_DNS_EVERY = 10.0
 TUN_DNS_GAP = 30.0
 TUN_DNS_TIMEOUT = 3.0
-# Порт mixed-входа спрашиваем не каждый круг: каждый connect оставляет строку
-# в журнале sing-box, а жив ли процесс, служба видит и без него.
-PROXY_PORT_EVERY = 10.0
 # Чем проверять полный конфиг вне VPN, как delay у clash_api (tunnel.DELAY_URL).
 TRIAL_URL = "https://cp.cloudflare.com/generate_204"
 PROXY_CHECK_URL = "https://cp.cloudflare.com/generate_204"
@@ -76,14 +73,7 @@ BY_DNS = "по DNS"
 
 
 def is_up(st):
-    """Поднят ли туннель по снимку пробера.
-
-    В proxy-режиме tun нет: признак — открытый mixed-вход, который служба
-    слушает на loopback. Одна формула на пробер, status.json и службу, иначе
-    окно и сторож расходились бы в ответе «включено ли».
-    """
-    if st.get("net_mode") == "proxy":
-        return bool(st.get("proxy_open"))
+    """Поднят ли туннель по снимку пробера."""
     return bool(st.get("tun")) and bool(st.get("r_low"))
 
 
@@ -392,12 +382,6 @@ class Prober:
         self._dns_said = False
         self._dns_fails = 0
         self._gen = 0
-        # Порт mixed-входа и его ответ: спрашиваем не каждый круг
-        # (PROXY_PORT_EVERY), иначе connect-пробы засоряют журнал sing-box.
-        self._proxy_lock = threading.Lock()
-        self._proxy_at = 0.0
-        self._proxy_port = None
-        self._proxy_open = False
 
     def remeasure(self):
         """Сетевая проверка, как на подъёме туннеля, даже если цикл не
@@ -465,17 +449,6 @@ class Prober:
     def probe_fast(self):
         up_idx, gw = winnet.default_route()
         pid = ",".join(str(p) for p in winnet.pids_of(paths.SINGBOX))
-        if self._net_mode() == "proxy":
-            port, opened = self._proxy_alive()
-            self.set(
-                iface=up_idx, gw=gw, net_mode="proxy",
-                proxy=f"127.0.0.1:{port}" if port else "",
-                proxy_open=opened, tun=None, r_low=False, r_high=False,
-                pid=pid, v6_off=winnet.v6_blocked(),
-                profile=self.current_profile(),
-            )
-            return
-
         tun = winnet.tun_index(paths.TUN_IP)
 
         # Половина адресов под tun, если её задевает хоть один маршрут tun: в обход
@@ -486,44 +459,13 @@ class Prober:
                   for half in ("0.0.0.0/1", "128.0.0.0/1")}
 
         self.set(
-            iface=up_idx, gw=gw, net_mode="tun", proxy="", proxy_open=False,
+            iface=up_idx, gw=gw,
             tun=tun,
             r_low=halves["0.0.0.0/1"], r_high=halves["128.0.0.0/1"],
             pid=pid,
             v6_off=winnet.v6_blocked(),
             profile=self.current_profile(),
         )
-
-    @staticmethod
-    def _net_mode():
-        """net_mode из tunnels.json; битый файл — tun, как и раньше."""
-        try:
-            return tunnels.load().get("net_mode", "tun")
-        except (OSError, ValueError):
-            return "tun"
-
-    def _proxy_alive(self):
-        """(порт, принимает ли) mixed-входа из отметки sysproxy.
-
-        Успех держим PROXY_PORT_EVERY: connect к своему входу сам пишется в
-        журнал sing-box, а для «включено ли» секундной точности не нужно.
-        Отказ не кэшируем: один занятый круг accept не должен выглядеть
-        выключенным VPN.
-        """
-        port = sysproxy.port()
-        now = time.monotonic()
-        with self._proxy_lock:
-            if now >= self._proxy_at or port != self._proxy_port:
-                self._proxy_open = (bool(port) and sysproxy.port_open(port)
-                                    and sysproxy.applied())
-                self._proxy_at = now + PROXY_PORT_EVERY if self._proxy_open else 0.0
-                self._proxy_port = port
-            return port, self._proxy_open
-
-    def _proxy_url(self):
-        """Адрес mixed-входа для сетевых проверок, '' — режим не proxy."""
-        s = self.snapshot()
-        return s.get("proxy", "") if s.get("net_mode") == "proxy" else ""
 
     @staticmethod
     def current_profile():
@@ -620,10 +562,9 @@ class Prober:
                 ("https://api.ipify.org", 6, _from_plain),
                 ("https://ifconfig.me/ip", 6, _from_plain))
         got = [{} for _ in asks]
-        proxy = self._proxy_url()
 
         def ask(i, url, timeout, parse):
-            got[i] = parse(self._get(url, timeout, proxy))
+            got[i] = parse(self._get(url, timeout))
 
         threads = [threading.Thread(target=ask, args=(i, *item), daemon=True)
                    for i, item in enumerate(asks)]
@@ -817,11 +758,7 @@ class Prober:
     def _slow_v6(self, gen=None):
         if gen is None:
             gen = self.route_gen()
-        # IPv6 в proxy-режиме законно идёт через туннель: проверяем мимо
-        # прокси, где физический аплинк закрыт брандмауэром. TUN-режим
-        # отвергает IPv6 без v6-выхода rule-set.
-        direct = self.snapshot().get("net_mode") == "proxy"
-        v6 = self._get("https://api6.ipify.org", 6, direct=direct)
+        v6 = self._get("https://api6.ipify.org", 6)
         self.set_if(gen,
                     v6_leak=v6 if re.match(r"^[0-9a-fA-F:]+$", v6 or "") else "")
 
@@ -943,8 +880,6 @@ class Prober:
         """
         data = self.snapshot()
         data["updated"] = time.time()
-        data["net_mode"] = data.get("net_mode", "tun")
-        data["proxy"] = data.get("proxy", "")
         data["up"] = is_up(data)
         data["version"] = paths.version()
         tmp = paths.STATUS_JSON + ".tmp"
@@ -986,10 +921,7 @@ class Prober:
                 self._forget_checks()
                 self._dns_reset()
             else:
-                # В proxy-режиме tun-DNS нет: система ходит через mixed-вход,
-                # а его живость уже видна по порту.
-                if s.get("net_mode") != "proxy":
-                    self._tun_dns()
+                self._tun_dns()
             if up and want_slow and self._take_slow():
                 # Занято — ответ той проверки мерил прошлый туннель (она шла
                 # во время переподключения): ждём её конца и меряем заново.

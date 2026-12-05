@@ -159,7 +159,7 @@ def _service_installed():
 QUEUED_OPS = frozenset({
     "start", "stop", "restart", "start_only", "use_config", "set_enabled",
     "del_config", "del_configs", "del_tunnel", "move_config",
-    "set_autostart", "log_level", "kill_switch", "net_mode", "show_config", "place_config",
+    "set_autostart", "log_level", "kill_switch", "show_config", "place_config",
     "tunnel_rules", "save_rules", "logs",
 })
 
@@ -436,13 +436,6 @@ class Api:
                 self._apply()
             finally:
                 self.js("logLevelDone")
-        elif name == "net_mode":
-            try:
-                self._guard(self._admin_call("set-net-mode",
-                                             mode="proxy" if arg else "tun"))
-                self._apply()
-            finally:
-                self.js("netModeDone")
         elif name == "kill_switch":
             # Служба переключает выход сама (выбор selector) — apply не нужен.
             # Галочка, как у журнала, возвращается к настоящему значению при любом UAC.

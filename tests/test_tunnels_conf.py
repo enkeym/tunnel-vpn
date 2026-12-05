@@ -41,7 +41,7 @@ def _tunnel(**over):
 
 def _data(*ts, **over):
     d = {"version": 1, "log_level": "info", "kill_switch": False,
-         "net_mode": "tun", "tunnels": list(ts)}
+         "tunnels": list(ts)}
     d.update(over)
     return d
 
@@ -66,7 +66,7 @@ def _profile(name):
 
 def test_нет_файла_пустой_список():
     assert tunnels.load() == {"version": 1, "log_level": "info", "kill_switch": False,
-                              "net_mode": "tun", "tunnels": []}
+                              "tunnels": []}
 
 
 def test_запись_и_чтение_дают_то_же():
@@ -233,21 +233,6 @@ def test_kill_switch_строго_булев_и_выключен_по_умолч
     assert tunnels.validate(_data(kill_switch=True))["kill_switch"] is True
 
 
-def test_режим_сети_по_умолчанию_tun():
-    d = _data()
-    del d["net_mode"]
-    assert tunnels.validate(d)["net_mode"] == "tun"
-
-
-def test_режим_сети_proxy_принимается():
-    assert tunnels.validate(_data(net_mode="proxy"))["net_mode"] == "proxy"
-
-
-def test_неизвестный_режим_сети_отказ():
-    with pytest.raises(ValueError, match="режим сети"):
-        tunnels.validate(_data(net_mode="tproxy"))
-
-
 def test_испорченный_json_отказ_а_не_пустой_список():
     with open(paths.TUNNELS_JSON, "w", encoding="utf-8") as fh:
         fh.write("{не json")
@@ -370,7 +355,6 @@ def test_переезд_нынешней_установки():
 
     assert data == {
         "version": 1, "log_level": "debug", "kill_switch": False,
-        "net_mode": "tun",
         "tunnels": [
             {"id": "work", "name": "Работа", "mode": "list", "proto": "wg",
              "active": "corp", "enabled": True, "include": ["corp.example"],
