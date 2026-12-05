@@ -655,6 +655,73 @@ def test_очередь_проверок_одного_туннеля_не_пер
                for n in ("w1", "w2", "w3"))
 
 
+def test_повторная_проверка_не_скрывает_уже_записанный_итог(core, monkeypatch):
+    _tunnel(monkeypatch)
+    repeated = []
+    done = threading.Event()
+
+    def log(line):
+        if line.endswith("проверка w1 («Работа»): up"):
+            repeated.append(core._test_conf("t1", "w1", wait=False))
+            done.set()
+
+    monkeypatch.setattr(core, "log", log)
+    monkeypatch.setattr(core, "_run_test", lambda *_: ("up", ""))
+
+    assert core._test_conf("t1", "w1", wait=False)["ok"]
+    assert done.wait(5)
+
+    assert repeated == [{"ok": True}]
+    check = core._tests_of("t1", ["w1"])["w1"]
+    assert check["result"] == "up" and not check["checking"]
+
+
+def test_vless_быстрый_результат_виден_пока_другой_профиль_проверяется(core, monkeypatch):
+    t = _vless(core, monkeypatch)
+    names = ("slow", "fast")
+    profiles = [{"id": name, "name": name, "proto": "vless", "fingerprint": name}
+                for name in names]
+    monkeypatch.setattr(core, "_tunnels", lambda: {"tunnels": [t]})
+    monkeypatch.setattr(tunnels, "list_confs", lambda tid, proto: names)
+    monkeypatch.setattr(service.subscriptions, "load", lambda: {"profiles": profiles})
+    monkeypatch.setattr(service.subscriptions, "find_profile",
+                        lambda subs, name: next(p for p in profiles if p["id"] == name))
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    slow_done = threading.Event()
+    fast_done = threading.Event()
+
+    @contextlib.contextmanager
+    def trial(tid, profile):
+        if profile["id"] == "slow":
+            slow_started.set()
+            assert release_slow.wait(5)
+        yield LINK, ""
+
+    def log(line):
+        for name, done in zip(names, (slow_done, fast_done)):
+            if line.endswith(f"проверка {name} («Работа»): up"):
+                done.set()
+
+    monkeypatch.setattr(core.tunnel, "trial_vless", trial)
+    monkeypatch.setattr(probe, "trial_check", lambda *_: ("up", ""))
+    core.log = log
+
+    try:
+        assert core._test_conf("t1", "slow", wait=False)["ok"]
+        assert slow_started.wait(2)
+        assert core._test_conf("t1", "fast", wait=False)["ok"]
+
+        assert fast_done.wait(2), "быстрый профиль ждёт медленный"
+        checks = core._tests_of("t1", names, "vless")
+        assert checks["fast"]["result"] == "up" and not checks["fast"]["checking"]
+        assert checks["slow"]["checking"]
+    finally:
+        release_slow.set()
+        assert slow_done.wait(2)
+        assert fast_done.wait(2)
+
+
 def test_живой_конфиг_обходит_запасные_в_очереди(core, monkeypatch):
     """↻ на работающей плитке: запрос не встаёт в хвост за временными пробами
     запасных, которые успели в очередь раньше него."""
@@ -900,3 +967,29 @@ def test_журнал_проверки_свой_у_туннеля(routes, monkey
     with t.trial("t1", buildconfig.parse_text(CONF)):
         pass
     assert opened == ["trial-t1"]
+
+
+def test_vless_пробы_одного_туннеля_изолируют_файлы_и_делят_маршрут(routes):
+    t = tunnel.Tunnel(lambda line: None)
+    t.uplink = (5, "192.168.1.1")
+    profile = service.proxy.parse_link(
+        "vless://11111111-1111-4111-8111-111111111111@198.51.100.7:443"
+        "?security=tls&type=ws&sni=example.com")
+
+    with t.trial_vless("t1", profile) as (first, error):
+        assert not error
+        with t.trial_vless("t1", profile) as (second, error):
+            assert not error
+            assert first["port"] != second["port"]
+            configs = [buildconfig.read_json(os.path.join(paths.RUN, name))
+                       for name in os.listdir(paths.RUN) if name.startswith("trial-t1_")]
+            assert {cfg["inbounds"][0]["listen_port"] for cfg in configs} == {
+                first["port"], second["port"]}
+            logs = paths.log_files("trial-t1")
+            for link in (first, second):
+                assert sum(path.endswith(f"_{link['username']}.log") for path in logs) == 1
+        assert "198.51.100.7/32" in routes.table
+
+    assert routes.added == [("198.51.100.7/32", 5, "192.168.1.1", 1)]
+    assert "198.51.100.7/32" not in routes.table
+    assert not any(name.startswith("trial-t1_") for name in os.listdir(paths.RUN))

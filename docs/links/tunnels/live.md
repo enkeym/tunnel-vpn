@@ -29,6 +29,8 @@ paths:
   `_drop_stale_sides` на каждой сборке. Перезапуск живого бокового — `tunnel.restart_side` → `_swap_slot`: новый
   процесс на свободном слоте (журнал — тот же открытый `Side.logfile`, `log_start` прежний), `PUT /proxies/via-<id>`
   (`_select`), стоп старого, `Side.slot`; не вышло — старый работает. Лежащий — `_start_side` на `Side.slot`.
+  При проверке `service._side_with_profile` узнаёт живой VLESS по `Side.running_source`; запасной
+  `tunnel.trial_vless` пишет отдельные `trial-<id>_<суффикс>.json` и `trial-<id>-<дата>_<суффикс>.log`.
   Основной процесс конфиг не перечитывает. `lib/tunnelvpn/tunnel.py:reload_sides` собирает `assemble` со связями
   (`buildconfig.links_of` — все слоты; одна связь вместо пары дала бы новые и полный перезапуск) и `clash_api` (`_api_link`) работающего `config.json`, `resolve=False`: совпал основной
   (`tunnel._fixed`: json round-trip, без `"log"` и `default` selector `out`) — на лету: новый в `built` —

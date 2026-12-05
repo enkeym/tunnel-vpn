@@ -110,6 +110,35 @@ def test_операции_идут_по_одной_в_порядке_очере�
     assert rec.max_running == 1
 
 
+def test_в_очереди_остаётся_последний_выбор_профиля_до_другой_операции(monkeypatch):
+    api = window.Api({})
+    rec = Recorder()
+    started, release = threading.Event(), threading.Event()
+    chosen = []
+
+    def dispatch(name, arg):
+        if name == "use_config":
+            chosen.append((arg["tunnel"], arg["name"]))
+            started.set()
+            assert release.wait(WAIT)
+        return rec.dispatch(name, arg)
+
+    monkeypatch.setattr(api, "_dispatch", dispatch)
+
+    api.send("use_config", {"tunnel": "home", "name": "a"})
+    assert started.wait(WAIT)
+    try:
+        api.send("use_config", {"tunnel": "home", "name": "b"})
+        api.send("use_config", {"tunnel": "home", "name": "c"})
+        api.send("use_config", {"tunnel": "work", "name": "d"})
+        api.send("use_config", {"tunnel": "home", "name": "e"})
+    finally:
+        release.set()
+    _settled(api, rec, 4)
+
+    assert chosen == [("home", "a"), ("home", "c"), ("work", "d"), ("home", "e")]
+
+
 def test_задача_из_работающего_воркера_не_остаётся_висеть(monkeypatch):
     api = window.Api({})
     rec = Recorder()
@@ -117,7 +146,7 @@ def test_задача_из_работающего_воркера_не_остаё
 
     def dispatch(name, arg):
         if name == "start":
-            api._jobs.put(("stop", {}))
+            api._post("stop", {})
             extra.set()
         return rec.dispatch(name, arg)
 

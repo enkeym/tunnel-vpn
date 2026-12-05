@@ -12,12 +12,12 @@
 
 import json
 import os
-import queue
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import deque
 
 from . import exports, forwardproxy, instance, ipc, paths, portable, proxy, routelist, settings, subscriptions, tunnels, update
 
@@ -191,6 +191,7 @@ class Api:
         # проверка идут из разных потоков, и статус, взятый раньше, не ляжет
         # поверх более свежего.
         self._render_lock = threading.Lock()
+        self._poll_wake = threading.Event()
         # ⏻ туннеля: мост зовёт send каждый раз в новом потоке, и запись старого
         # нажатия могла лечь поверх нового — туннель оставался не таким, как на
         # кнопке. Страница нумерует нажатия (seq), {id: последний записанный};
@@ -207,7 +208,7 @@ class Api:
         self._setup = None
         self._upd_cancel = threading.Event()
         self._upd_thread = None
-        self._jobs = queue.Queue()
+        self._jobs = deque()
         self._jobs_lock = threading.Lock()
         self._jobs_running = False
 
@@ -229,26 +230,25 @@ class Api:
         return None
 
     def _post(self, name, arg):
-        self._jobs.put((name, arg))
-        self._pump()
-
-    def _pump(self):
         with self._jobs_lock:
-            if self._jobs_running or self._jobs.empty():
+            if name == "use_config" and self._jobs and isinstance(arg, dict):
+                last, previous = self._jobs[-1]
+                if (last == name and isinstance(previous, dict)
+                        and previous.get("tunnel") == arg.get("tunnel")):
+                    self._jobs.pop()
+            self._jobs.append((name, arg))
+            if self._jobs_running:
                 return
             self._jobs_running = True
         threading.Thread(target=self._drain_jobs, daemon=True).start()
 
     def _drain_jobs(self):
         while True:
-            try:
-                name, arg = self._jobs.get_nowait()
-            except queue.Empty:
-                with self._jobs_lock:
+            with self._jobs_lock:
+                if not self._jobs:
                     self._jobs_running = False
-                if not self._jobs.empty():
-                    self._pump()
-                return
+                    return
+                name, arg = self._jobs.popleft()
             self._run(name, arg)
 
     def _dispatch(self, name, arg):
@@ -259,8 +259,10 @@ class Api:
             # Перезагруженная страница считает нажатия заново.
             with self._flip_lock:
                 self._flip_seq.clear()
-            self.refresh(full=True)
-            self.reveal()
+            try:
+                st = self.refresh()
+            finally:
+                self.reveal()
             if not self.hidden:
                 self._focus()
             # Статус туннелей сразу при открытии: сама служба меряет сеть
@@ -268,6 +270,8 @@ class Api:
             # Спрятанному окну проверка ни к чему — её сделает показ.
             if not self.hidden:
                 threading.Thread(target=self._check, daemon=True).start()
+            if st is not None:
+                self._refresh_details(st)
         elif name == "check":
             threading.Thread(target=self._check, daemon=True).start()
         elif name == "test_config":
@@ -635,10 +639,22 @@ class Api:
                 return
             self.js("render", st)
         if full:
-            self.js("renderVersion", {"app": st.get("version", paths.version()),
-                                      "singbox": st.get("singbox", "")})
-            self.js("renderHowto", self._howto())
-            self._push_logs()
+            self._refresh_details(st)
+        return st
+
+    def _refresh_details(self, st):
+        self.js("renderVersion", {"app": st.get("version", paths.version()),
+                                  "singbox": st.get("singbox", "")})
+        self.js("renderHowto", self._howto())
+
+    def _poll_status(self):
+        while self.holder.get("window") is not None:
+            self._poll_wake.clear()
+            st = self.refresh() if not self.hidden else None
+            checking = any(test.get("checking")
+                           for t in (st or {}).get("tunnels", ())
+                           for test in (t.get("tests") or {}).values())
+            self._poll_wake.wait(ipc.CHECK_POLL if checking else POLL_EVERY)
 
     def _check(self):
         """Проверка туннелей службой сейчас; страница на это время пишет
@@ -668,6 +684,7 @@ class Api:
                 try:
                     self._guard(ipc.call("test-config", tunnel=arg["tunnel"],
                                          name=name, wait=False))
+                    self._poll_wake.set()
                 except Exception as exc:
                     self.js("failed", str(exc))
         finally:
@@ -1858,11 +1875,7 @@ def open_window(resident=False, hidden=False, tray_pid=None):
             api._log(f"страница не ответила за {READY_WAIT:.0f} с — WebView2 "
                      "не поднялся, окно перезапускается")
             os._exit(READY_LOST)
-        while holder.get("window") is not None:
-            # Спрятанному окну опрос не нужен — свежее состояние даст показ.
-            if not api.hidden:
-                api.refresh()
-            time.sleep(POLL_EVERY)
+        api._poll_status()
 
     threading.Thread(target=poll, daemon=True).start()
     if api.cold:

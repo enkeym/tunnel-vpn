@@ -123,7 +123,8 @@ def log_files(prefix):
     Имя сверяется с шаблоном целиком: иначе журналы tunnel-work попали бы
     и в выборку tunnel-work-2.
     """
-    pat = re.compile(rf"^{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}\.log$")
+    pat = re.compile(rf"^{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}"
+                     rf"(?:_[0-9a-f]{{16}})?\.log$")
     try:
         names = os.listdir(LOGS)
     except OSError:

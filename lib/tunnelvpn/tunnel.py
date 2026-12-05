@@ -137,6 +137,7 @@ class Side:
         # Метка .conf, из которого собран процесс (_conf_stamp): по ней
         # reload_sides узнаёт, у кого сменился конфиг.
         self.source = None
+        self.running_source = None
         # Слот socks, на котором работает процесс, — его выбирает selector
         # via-<id>; перезапуск живого идёт на другой (Tunnel.restart_side).
         self.slot = 0
@@ -198,6 +199,7 @@ class Tunnel:
         # следов — под одним замком: иначе уборка застала бы процесс, ещё не
         # записанный сюда.
         self._trials = set()
+        self._trial_ports = set()
         self._trials_lock = threading.Lock()
         # «Выключить» посреди start: включение идёт до 30 с, и без отмены
         # человек ждал бы его конца, чтобы выключить. start бросает на
@@ -334,7 +336,7 @@ class Tunnel:
 
     # -------------------------------------------------------------- логи
 
-    def open_log(self, prefix="vpn"):
+    def open_log(self, prefix="vpn", suffix=""):
         """Свежий файл лога <prefix>-<дата>.log, открытый на дозапись;
         старые сверх KEEP_LOGS удаляются — у каждого префикса свои десять.
 
@@ -345,12 +347,12 @@ class Tunnel:
         """
         paths.ensure_dirs()
         existing = paths.log_files(prefix)
-        st = os.stat(existing[-1]) if existing else None
+        st = os.stat(existing[-1]) if existing and not suffix else None
         if st and time.time() - st.st_mtime < 60 and st.st_size < LOG_ROLL_BYTES:
             path = existing[-1]
         else:
             stamp = datetime.datetime.now().strftime(paths.LOG_STAMP)
-            path = os.path.join(paths.LOGS, f"{prefix}-{stamp}.log")
+            path = os.path.join(paths.LOGS, f"{prefix}-{stamp}{suffix}.log")
             existing.append(path)
         # Имя — это дата, поэтому сортировка по имени хронологическая.
         for old in existing[:-KEEP_LOGS]:
@@ -466,9 +468,12 @@ class Tunnel:
         self.log("→ собираю конфиг из conf\\…")
         built_at = time.monotonic()
         try:
+            snapshot = buildconfig.sources()
+            stamps = _stamps(*snapshot)
             # Без отказа «sing-box уже работает»: следы прошлого запуска убраны
             # выше, а из нашей папки сейчас работают только проверки (trial).
-            built = buildconfig.main(log=self.log, check_running=False)
+            built = buildconfig.main(log=self.log, check_running=False,
+                                     sources_snapshot=snapshot)
         except SystemExit as exc:
             # buildconfig сообщает об ошибках через sys.exit с текстом.
             return str(exc) or "не удалось собрать конфиг — проверьте conf\\*.conf"
@@ -479,7 +484,6 @@ class Tunnel:
         main_cfg = buildconfig.read_json(paths.CONFIG_JSON)
         self.main_id = buildconfig.main_id(main_cfg)
         self.sides = [Side(tid, name) for tid, name in built]
-        stamps = _stamps()
         for side in self.sides:
             side.source = stamps.get(side.tid)
 
@@ -755,7 +759,9 @@ class Tunnel:
         self._stop_side(side)
         side.logfile = self.open_log(side.log_prefix)
         side.log_start = (side.logfile.name, side.logfile.tell())
-        side.proc, err = self._spawn(side, side.slot, link, side.logfile)
+        proc, err = self._spawn(side, side.slot, link, side.logfile)
+        side.running_source = side.source if not err else None
+        side.proc = proc
         if side.proc is None:
             self._stop_side(side)
         else:
@@ -872,7 +878,7 @@ class Tunnel:
                 tid, f"проверка [{tag}]",
                 lambda link: buildconfig.side_config_vless(profile, link,
                                                            server=peer),
-                peer) as got:
+                peer, isolated=True) as got:
             yield got
 
     def check_proxies(self, profiles):
@@ -910,12 +916,18 @@ class Tunnel:
         return working
 
     @contextlib.contextmanager
-    def _trial_run(self, tid, label, config, peer=""):
+    def _trial_run(self, tid, label, config, peer="", isolated=False):
         if not os.path.isfile(paths.SINGBOX):
             yield None, "нет sing-box — переустановите приложение"
             return
-        link = buildconfig.new_link()
-        path = os.path.join(paths.RUN, f"{TRIAL_PREFIX}-{tid}.json")
+        with self._trials_lock:
+            link = buildconfig.new_link()
+            while link["port"] in self._trial_ports:
+                link = buildconfig.new_link()
+            self._trial_ports.add(link["port"])
+        prefix = f"{TRIAL_PREFIX}-{tid}"
+        suffix = f"_{link['username']}" if isolated else ""
+        path = os.path.join(paths.RUN, f"{prefix}{suffix}.json")
         uplink, route, proc, logfile = self.uplink, None, None, None
         got = None, "sing-box не запустился"
         try:
@@ -924,9 +936,9 @@ class Tunnel:
                 buildconfig.write_json(path, config(link))
                 if peer:
                     route = self._trial_route_up(peer, uplink)
-                logfile = self.open_log(f"{TRIAL_PREFIX}-{tid}")
-                start = logfile.tell()
                 with self._trials_lock:
+                    logfile = self.open_log(prefix, suffix) if isolated else self.open_log(prefix)
+                    start = logfile.tell()
                     proc = subprocess.Popen(
                         [paths.SINGBOX, "run", "-c", path, "--disable-color"],
                         cwd=paths.BIN, stdout=logfile, stderr=subprocess.STDOUT,
@@ -946,8 +958,9 @@ class Tunnel:
             yield got
         finally:
             _end(proc)
-            if proc is not None:
-                with self._trials_lock:
+            with self._trials_lock:
+                self._trial_ports.discard(link["port"])
+                if proc is not None:
                     self._trials.discard(proc.pid)
             if logfile is not None:
                 logfile.close()
@@ -995,6 +1008,7 @@ class Tunnel:
         """Гасит один боковой процесс и закрывает его журнал."""
         _end(side.proc)
         side.proc = None
+        side.running_source = None
         if side.logfile is not None:
             try:
                 side.logfile.close()
@@ -1044,6 +1058,7 @@ class Tunnel:
             _end(proc)
             return err
         _end(side.proc)
+        side.running_source = side.source
         side.proc, side.slot, side.started = proc, slot, time.monotonic()
         return ""
 
@@ -1611,14 +1626,8 @@ def _conf_stamp(path):
     return path, st.st_mtime_ns, st.st_size
 
 
-def _stamps():
-    """{id: метка активного .conf} включённых туннелей по tunnels.json;
-    испорчен — пусто."""
-    try:
-        data = tunnels.load()
-    except ValueError:
-        return {}
-    return {t["id"]: _conf_stamp(tunnels.active_conf(t))
+def _stamps(data, confs):
+    return {t["id"]: _conf_stamp(confs[t["id"]])
             for t in data["tunnels"] if t["enabled"]}
 
 

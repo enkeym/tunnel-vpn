@@ -449,13 +449,22 @@ def test_отказ_проверки_виден_и_кнопка_отпускае
 def test_группа_проверяется_последовательно_выбранный_первым(monkeypatch):
     api, _, shown = _api(monkeypatch, [])
     calls = []
-    monkeypatch.setattr(ipc, "call", lambda op, **kw: calls.append((op, kw)) or
-                        {"ok": True, "status": {}})
+    wake_at = []
+
+    def call(op, **kw):
+        calls.append((op, kw))
+        if op == "test-config":
+            wake_at.append(api._poll_wake.is_set())
+            api._poll_wake.clear()
+        return {"ok": True, "status": {}}
+
+    monkeypatch.setattr(ipc, "call", call)
     arg = {"tunnel": "home", "names": ["pt", "de", "nl"]}
 
     api._test_group(arg)
 
     assert [kw["name"] for op, kw in calls if op == "test-config"] == ["pt", "de", "nl"]
+    assert wake_at == [False, True, True]
     assert shown == [("render", {}), ("testDone", arg)]
 
 

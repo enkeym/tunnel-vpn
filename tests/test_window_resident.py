@@ -151,6 +151,50 @@ def test_холодное_окно_показывается_на_ready_уже_о
     assert shown.count("show") == 1
 
 
+def test_холодное_окно_не_ждёт_диагностику_и_журнал(monkeypatch):
+    api, _, shown = _api(monkeypatch)
+    api.holder["window"] = _Window(shown)
+    api.cold = True
+
+    def call(op, **payload):
+        shown.append(op)
+        if op == "howto":
+            raise ipc.NotRunning("диагностика ещё не готова")
+        return {"ok": True, "status": {}}
+
+    monkeypatch.setattr(ipc, "call", call)
+
+    api.send("ready")
+    assert shown.index("render") < shown.index("show") < shown.index("howto")
+    assert "log" not in shown
+
+    api.send("logs")
+    assert "log" in shown
+
+
+def test_опрос_ускоряется_пока_профиль_проверяется(monkeypatch):
+    api, _, _ = _api(monkeypatch)
+    api.holder["window"] = object()
+    intervals = []
+    pending = iter((False, True, False))
+
+    def call(op, **payload):
+        test = {"checking": next(pending)}
+        return {"ok": True, "status": {"tunnels": [{"tests": {"home": test}}]}}
+
+    def wait(interval):
+        intervals.append(interval)
+        if len(intervals) == 3:
+            api.holder["window"] = None
+
+    monkeypatch.setattr(ipc, "call", call)
+    monkeypatch.setattr(api._poll_wake, "wait", wait)
+
+    api._poll_status()
+
+    assert intervals == [window.POLL_EVERY, ipc.CHECK_POLL, window.POLL_EVERY]
+
+
 def test_прогретое_окно_на_ready_остаётся_спрятанным(monkeypatch):
     api, _, shown = _api(monkeypatch)
     api.holder["window"] = _Window(shown)

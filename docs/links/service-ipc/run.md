@@ -16,16 +16,17 @@ paths:
   журнал `trial-<id>-*.log`, при живом VPN host-маршрут к пиру без записи в `owned`, общий у проверок с одним
   пиром — счётчик `Tunnel._trial_routes`) → `probe.trial_check`. Файлы на id ↔ замок на id
   `Core._trial_locks` (временный процесс — в `_test_slot`) и одна очередь `Core._test_queues`/`_test_worker`
-  на туннель через `_queue_test`/`_test_job` (что меряется сейчас — в `Core._test_busy`): разные туннели
-  проверяются разом, конфиги одного — по одному; живой конфиг (`_swap_from`) спрашивает работающий процесс,
-  поэтому идёт своим потоком сразу, не дожидаясь начатой временной пробы запасного, а `swap` встаёт в начало
-  очереди и ждёт перезапуска процесса
+  на WG-туннель (`_queue_test`/`_test_job`, занятые конфиги — `Core._test_busy`). Запасные VLESS-профили идут через
+  общую очередь с `VLESS_TEST_WORKERS` потоками; `trial_vless` выделяет каждой пробе свой JSON и журнал.
+  Живой конфиг (`_swap_from`) спрашивает работающий процесс своим потоком, а `swap` встаёт в начало очереди
+  и ждёт перезапуска процесса
   (`_dns_via_proxy` — CONNECT на DNS:53, `Prober._http_code(url, proxy)`). Итоги те же, что у `check`
   (`up`/`rules`/`error`/`none`); ответ при DNS — `probe.BY_DNS`, не адрес. Отправитель — ↻ на плитке
   `send('test_config')` и «Проверить все» `send('test_group', {tunnel, names})` →
   `lib/tunnelvpn/window.py:_test_config`/`_test_group` с `wait=False`: ответ сразу, канал не держится
-  до конца замера; итог `tests[имя]` читают `cardState`/`spareState`/`testState`
-  в `lib/tunnelvpn/ui/js/cards.js`, `checking` держит там «проверяю…».
+  до конца замера; после каждого принятого запроса просыпается `_poll_status`. Пока есть `checking`, статус
+  читается через `ipc.CHECK_POLL`; `cardState`/`spareState`/`testState` в `lib/tunnelvpn/ui/js/cards.js`
+  берут итог каждой строки из `tests[имя]`.
 - `set-enabled` {`tunnel`, `on`: bool} (USER_OPS, как `stop`) → `lib/tunnelvpn/service.py:_set_enabled`: любой
   туннель, основной тоже (выключенный остаётся основным, `tunnels.main_on` — None), пишет `enabled` в
   `tunnels.json`; живой VPN переносит `apply` отправителя (как после
