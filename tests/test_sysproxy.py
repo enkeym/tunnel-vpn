@@ -26,6 +26,7 @@ class Reg:
     KEY_SET_VALUE = 2
     REG_DWORD = 4
     REG_SZ = 1
+    REG_BINARY = 3
 
     def __init__(self):
         self.keys = {}
@@ -46,7 +47,9 @@ class Reg:
     def QueryValueEx(self, key, name):
         if name not in key.values:
             raise FileNotFoundError(name)
-        return key.values[name], self.REG_SZ
+        value = key.values[name]
+        kind = self.REG_BINARY if isinstance(value, (bytes, bytearray)) else self.REG_SZ
+        return value, kind
 
     def SetValueEx(self, key, name, reserved, kind, value):
         key.values[name] = value
@@ -113,7 +116,7 @@ def test_restore_возвращает_прежние_и_убирает_отме�
     assert sysproxy.restore() is True
 
     assert _values(reg) == OLD
-    assert not (tmp_path / "proxy.json").exists()
+    assert _mark(tmp_path) == {"port": 24567}
     assert calls == [1, 1]
 
 
@@ -126,7 +129,7 @@ def test_restore_не_трогает_чужой_прокси(reg, calls, tmp_pat
     assert sysproxy.restore() is False
 
     assert _values(reg)["ProxyServer"] == "192.168.1.1:8080"
-    assert not (tmp_path / "proxy.json").exists()
+    assert _mark(tmp_path) == {"port": 24567}
     assert calls == [1]
 
 
@@ -138,6 +141,72 @@ def test_повторное_включение_не_затирает_снимо�
 
     assert _values(reg)["ProxyServer"] == "127.0.0.1:2222"
     assert _mark(tmp_path)["saved"] == OLD
+
+
+def test_restore_возвращает_блобы_прежних_настроек(reg, calls, tmp_path):
+    _put(reg, dict(OLD, DefaultConnectionSettings=b"\x01old",
+                   SavedLegacySettings=b"\x02legacy"))
+    sysproxy.apply(24567)
+    _values(reg)["DefaultConnectionSettings"] = b"\x03vpn"
+
+    assert sysproxy.restore() is True
+
+    assert _values(reg)["DefaultConnectionSettings"] == b"\x01old"
+    assert _values(reg)["SavedLegacySettings"] == b"\x02legacy"
+    assert _mark(tmp_path) == {"port": 24567}
+
+
+def test_restore_убирает_блобы_которых_не_было(reg, calls, tmp_path):
+    _put(reg, OLD)
+    sysproxy.apply(24567)
+    _values(reg)["DefaultConnectionSettings"] = b"\x03vpn"
+
+    assert sysproxy.restore() is True
+
+    assert "DefaultConnectionSettings" not in _values(reg)
+
+
+def test_отметка_без_блоба_их_не_трогает(reg, calls, tmp_path):
+    _put(reg, OLD)
+    sysproxy.apply(24567)
+    mark = _mark(tmp_path)
+    mark.pop("blobs")
+    mark["entries"][""].pop("blobs")
+    (tmp_path / "proxy.json").write_text(json.dumps(mark), encoding="utf-8")
+    _values(reg)["DefaultConnectionSettings"] = b"\x03vpn"
+
+    assert sysproxy.restore() is True
+
+    assert _values(reg)["DefaultConnectionSettings"] == b"\x03vpn"
+
+
+def test_повторное_включение_не_затирает_блобы(reg, tmp_path):
+    _put(reg, dict(OLD, DefaultConnectionSettings=b"\x01old"))
+    sysproxy.apply(1111)
+    _values(reg)["DefaultConnectionSettings"] = b"\x03vpn"
+
+    sysproxy.apply(2222)
+    sysproxy.restore()
+
+    assert _values(reg)["DefaultConnectionSettings"] == b"\x01old"
+
+
+def test_порт_переживает_снятие_прокси(reg, calls, tmp_path):
+    _put(reg, OLD)
+    sysproxy.apply(24567)
+
+    sysproxy.restore()
+
+    assert sysproxy.mark() == {}
+    assert sysproxy.port() == 24567
+
+
+def test_отметка_с_портом_не_считается_следом(reg, tmp_path):
+    (tmp_path / "proxy.json").write_text('{"port": 24567}', encoding="utf-8")
+
+    assert sysproxy.restore() is False
+    assert sysproxy.mark() == {}
+    assert sysproxy.port() == 24567
 
 
 def test_битая_отметка_не_мешает(reg, tmp_path, calls):
@@ -300,7 +369,7 @@ def test_сбой_одного_куста_не_отменяет_остальны
     assert sysproxy.restore() is True
 
     assert reg.keys[_user_path(reg, "S-1-5-21-1")] == OLD
-    assert not (tmp_path / "proxy.json").exists()
+    assert "server" not in _mark(tmp_path)
 
 
 def test_ошибка_токена_это_OSError(monkeypatch):
