@@ -244,6 +244,29 @@ def test_выбор_конфига_без_прав_по_id_туннеля(monkey
     assert admin == []
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_итог_выбора_конфига_привязан_к_запросу(monkeypatch, ok):
+    api, _, shown = _api(monkeypatch, [])
+    reply = ({"ok": True, "applied": "sides", "route_gen": 12} if ok
+             else {"ok": False, "error": "конфиг не применить"})
+    monkeypatch.setattr(ipc, "call", lambda op, **kw: reply if op == "set-active"
+                        else {"ok": True, "status": {}})
+
+    api.send("use_config", {"tunnel": "home", "name": "de-2", "seq": 7})
+
+    assert ("configApplied", {"tunnel": "home", "seq": 7, "reply": reply}) in shown
+    assert not any(name == "failed" for name, _ in shown)
+
+
+def test_выбор_конфига_без_id_туннеля_возвращает_ошибку(monkeypatch):
+    api, _, shown = _api(monkeypatch, [])
+    monkeypatch.setattr(ipc, "call", lambda op, **kw: {"ok": True, "status": {}})
+
+    api.send("use_config", {"name": "de-2", "seq": 7})
+
+    assert any(name == "failed" for name, _ in shown)
+
+
 def test_вкл_выкл_туннеля_без_прав_и_сразу_на_живой_vpn(monkeypatch):
     api, admin, shown = _api(monkeypatch, [])
     calls = []

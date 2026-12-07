@@ -229,6 +229,10 @@ SYSTEM_DNS_WAIT = 4.0
 PUBLIC_DNS = ("8.8.8.8", "1.1.1.1")
 
 
+class TemporaryPeerDNS(SystemExit):
+    pass
+
+
 def _ask_dns(name, wait):
     """Спрашивает системный и запасные DNS разом, ждёт не дольше wait.
 
@@ -245,7 +249,7 @@ def _ask_dns(name, wait):
         try:
             return socket.getaddrinfo(name, None, socket.AF_INET)[0][4][0]
         except (OSError, IndexError) as exc:
-            return OSError(str(exc))
+            return exc
 
     def run(source, ask):
         answer = ask()
@@ -383,6 +387,8 @@ def resolve_peer(name, tag, log=print, net_dns=None):
         log(f"  [{tag}] {name}: DNS сети не ответил, прошлого адреса нет — "
             f"спрашиваю системный")
     ip, publics = _ask_dns(name, SYSTEM_DNS_WAIT)
+    temporary = (ip is None or isinstance(ip, TimeoutError)
+                 or (isinstance(ip, socket.gaierror) and ip.errno == socket.EAI_AGAIN))
     if isinstance(ip, str) and not _usable_peer_ip(ip):
         log(f"  [{tag}] {name}: системный DNS вернул {ip} — не адрес сервера, пропускаю")
         ip = None
@@ -397,8 +403,11 @@ def resolve_peer(name, tag, log=print, net_dns=None):
         else:
             ip = known
             if not ip:
-                sys.exit(f"[{tag}] не удалось резолвить {name}: {exc}; "
-                         f"публичный DNS не ответил, прошлого адреса нет")
+                message = (f"[{tag}] не удалось резолвить {name}: {exc}; "
+                           f"публичный DNS не ответил, прошлого адреса нет")
+                if temporary:
+                    raise TemporaryPeerDNS(message)
+                sys.exit(message)
             log(f"  [{tag}] {name}: ни один DNS не ответил ({exc}), "
                 f"беру прошлый адрес {ip}")
             phase("прошлый адрес")

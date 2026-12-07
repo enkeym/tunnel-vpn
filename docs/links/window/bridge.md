@@ -7,8 +7,8 @@ paths:
 ## Мост WebView2
 - Сообщения JS → Python: `send('<имя>', arg)` в `lib/tunnelvpn/ui/js/*.js` ↔ ветки
   `lib/tunnelvpn/window.py:_dispatch`. Имя без ветки молча возвращает `None` — кнопка не делает ничего.
-  Форма `arg` — тоже договор: `{tunnel, name}` у `use_config`/`show_config`/`edit_config`/`test_config`
-  (его же `_test_config` возвращает в `testDone`),
+  Форма `arg` — тоже договор: `{tunnel, name, seq}` у `use_config`; `{tunnel, name}` у
+  `show_config`/`edit_config`/`test_config` (его же `_test_config` возвращает в `testDone`),
   `{tunnel, name, drop_tunnel}` у `del_config`, `{tunnel, name, to, drop_tunnel}` у `move_config`,
   `{tunnel, mode, keep_enabled?}` у `set_mode` (all — «всё остальное через этот туннель»; list — «Только выбранные» с
   листа, шлёт `rules.js:switchMode`, минуя авто-`spare`/`promoted`: payload без списков; list ставит `pinned` в
@@ -40,16 +40,19 @@ paths:
 - Общий оптимистичный слой — `WANT`/`wanted`/`sendWanted`/`PENDING_MS` в `lib/tunnelvpn/ui/js/core.js`
   (одна реализация на карточки и топбар): целевое состояние рисуется сразу, команда уходит фоном,
   сверка — по push-статусу (`wanted` снимает ключ, когда статус догнал или вышло `PENDING_MS`).
-  Ключи: `on:<id>`/`pick:<id>` (`cards.js`), `vpn:up` — желаемый VPN целиком
+  Ключи: `on:<id>` (`cards.js`), `vpn:up` — желаемый VPN целиком
   (`topbar.js:toggleVpn`/`restartVpn` задают, `topbar.js:shouldStop` сверяет на каждой отрисовке,
-  `cards.js:startOnly` ставит вместе с флагами). Отказ — `failed` → `ON_FAILED` чистит `WANT`
-  целиком (откат) и снимает `PENDING` топ-бара, тост об ошибке. Свой `seq` у `set_enabled` при этом
-  обязателен: `wanted` — про отрисовку, порядок записи на VPN держит `_flip`. `Api._post` оставляет последний
-  из соседних `use_config` в очереди одного туннеля; уже начатая операция доходит до ответа.
+  `cards.js:startOnly` ставит вместе с флагами). Отказ — `failed` → `ON_FAILED` снимает эти ключи
+  и `PENDING` топ-бара, тост об ошибке. Свой `seq` у `set_enabled` при этом обязателен: `wanted` — про
+  отрисовку, порядок записи на VPN держит `_flip`. `pick:<id>` (`cards.js`) хранит запрос `use_config` до
+  `configApplied({tunnel, seq, reply})` с тем же номером или до таймаута; выбранный конфиг берётся из `render`.
+  `Api._post` отбрасывает старые `seq` и оставляет последний из соседних `use_config` одного туннеля;
+  начатая операция доходит до своего ответа. `config_timing({seq, phase, ms})` пишет время до ответа
+  или до подтверждения трафика по статусу того же `route_gen`.
 - Вызовы Python → JS: `lib/tunnelvpn/window.py:js` / `lib/tunnelvpn/window.py:jsn` с именем функции
   (`render`, `renderHowto`, `renderVersion`, `renderLogs`, `failed`, `closeSheet`,
   `showConf(tid, name, text)`, `askPlace`, `showRules`, `rulesSaved`, `rulesMoved`, `rulesFailed`, `fillRules`, `checkStart`,
-  `checkSides(st, ids)`, `checkDone`, `testDone({tunnel, name})`, `askSwap({tunnel, clash})`, `autostartDone`,
+  `checkSides(st, ids)`, `checkDone`, `testDone({tunnel, name})`, `configApplied`, `askSwap({tunnel, clash})`, `autostartDone`,
   `logLevelDone`, `showAbout`) ↔ одноимённые функции верхнего уровня в `lib/tunnelvpn/ui/js/*.js` (`testDone`, `askSwap` —
   `cards.js`). Переименовал функцию — ошибка уходит в `jserror`, на экране ничего.
 - Статус для `render`/`checkSides` берут и отдают под `lib/tunnelvpn/window.py:Api._render_lock`: `refresh`

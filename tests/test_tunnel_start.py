@@ -835,6 +835,54 @@ def test_проверка_конфига_не_след_прошлого_запу
     assert tun._strays() == [trial.pid]
 
 
+@pytest.mark.parametrize("existing_route", [False, True])
+def test_отмена_ранней_пробы_убирает_процесс_файл_и_свой_маршрут(
+        env, monkeypatch, existing_route):
+    tun, _, seen = env
+    tun.uplink = (18, "192.168.0.1")
+    peer = "198.51.100.7"
+    route = (f"{peer}/32", *tun.uplink, 1)
+    if existing_route:
+        seen["net"].added.append(route)
+    deleted = []
+    monkeypatch.setattr(seen["net"], "del_route",
+                        lambda prefix, idx: deleted.append((prefix, idx)))
+    lease = tunnel.TrialLease()
+    entered, finish = threading.Event(), threading.Event()
+    result = []
+
+    def run():
+        with tun._trial_run("home", "проверка", lambda _link: {}, peer,
+                            isolated=True, early=lease) as (link, error):
+            result.append((link, error))
+            entered.set()
+            finish.wait(3)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        link, error = result[0]
+        assert not error
+        proc = seen["proc"]
+        assert os.path.isfile(proc.cfg)
+        assert proc.pid in tun._trials
+        assert seen["net"].added == [route]
+
+        lease.close()
+
+        assert proc.terminated
+        assert not os.path.exists(proc.cfg)
+        assert deleted == ([] if existing_route else [(f"{peer}/32", tun.uplink[0])])
+        assert proc.pid not in tun._trials
+        assert link["port"] not in tun._trial_ports
+    finally:
+        finish.set()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert len(deleted) == int(not existing_route)
+
+
 def test_след_прошлого_запуска_добивается_сразу_принудительно(env, monkeypatch):
     """taskkill без /F sing-box без окна не гасит: уборка ждала его 10 с впустую."""
     tun, _build, seen = env
