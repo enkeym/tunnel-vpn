@@ -163,6 +163,7 @@ def _core(monkeypatch):
     monkeypatch.setattr(service.winnet, "default_route",
                         lambda: route()[1:])
     monkeypatch.setattr(service.winnet, "route_status", route)
+    monkeypatch.setattr(service.winnet, "iface_addrs", lambda _idx: ["192.168.0.10"])
     # Новая сеть пропускает трафик, пока тест не скажет иначе: без сокетов наружу.
     monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: True)
     _net(core, OFFICE)
@@ -982,8 +983,12 @@ def test_после_перезапуска_перебор_не_ждёт_back_eve
     core.tunnel.home.started = 90.0
     core.tunnel.out = buildconfig.BLOCK_TAG
     core._kicked = ("home",)
-    monkeypatch.setattr(core.tunnel, "delay",
-                        lambda tag, timeout_ms=3000: None)
+    def delay(tag, timeout_ms=3000, deadline=None):
+        wait = timeout_ms / 1000 + 2
+        clock[0] += wait if deadline is None else min(wait, deadline - clock[0])
+        return None
+
+    monkeypatch.setattr(core.tunnel, "delay", delay)
 
     def wait(seconds):
         clock[0] += seconds
@@ -997,7 +1002,80 @@ def test_после_перезапуска_перебор_не_ждёт_back_eve
     core._mind_sides([], [])
 
     assert fallen == ["home"]
-    assert clock[0] - 100.0 <= service.RETRY_BACK_BUDGET + probe.SETTLE_PAUSE
+    assert clock[0] - 100.0 <= service.RETRY_BACK_BUDGET
+
+
+@pytest.mark.parametrize("out", [buildconfig.DIRECT_TAG, buildconfig.BLOCK_TAG])
+@pytest.mark.parametrize("change", ["", "stamp", "route", "out"])
+def test_готовит_резерв_параллельно_возврату_и_проверяет_актуальность(
+        monkeypatch, out, change):
+    core = _core(monkeypatch)
+    core.tunnel.out = out
+    core._kicked = ("home",)
+    core.tunnel.home.started = 1.0
+    main = {"id": "home", "name": "Личный", "mode": "all",
+            "proto": "vless", "active": "old"}
+    profile = {"id": "spare", "fingerprint": "original"}
+    stamp = ["original"]
+    monkeypatch.setattr(core, "_spares", lambda *_a: (main, ["spare"]))
+    monkeypatch.setattr(core, "_last_up_here", lambda *_a: True)
+    monkeypatch.setattr(core, "_conf_stamp", lambda *_a: stamp[0])
+    monkeypatch.setattr(core, "_auto_profiles", lambda *_a: [])
+    monkeypatch.setattr(core, "_side_with_profile", lambda *_a: None)
+    monkeypatch.setattr(service.subscriptions, "load", lambda: {"profiles": [profile]})
+    checked = threading.Event()
+    taken, sequential = [], []
+    locked_reads = []
+
+    def out_now(deadline=None):
+        if core.lock.locked():
+            locked_reads.append(core.tunnel.out)
+        return core.tunnel.out
+
+    def worker(target, daemon):
+        def run():
+            try:
+                target()
+            finally:
+                checked.set()
+        return threading.Thread(target=run, daemon=daemon)
+
+    @service.contextlib.contextmanager
+    def trial(_tid, _profile, **kwargs):
+        assert not taken
+        yield {"port": 10080}, ""
+
+    def recovery(_main, _out, budget=0):
+        if budget:
+            assert checked.wait(1)
+            assert not taken
+            if change == "stamp":
+                stamp[0] = "changed"
+            elif change == "route":
+                core.prober.new_route()
+            elif change == "out":
+                core.tunnel.out = (buildconfig.BLOCK_TAG if out == buildconfig.DIRECT_TAG
+                                   else buildconfig.DIRECT_TAG)
+            return _out, False
+        return _out, None
+
+    monkeypatch.setattr(core.tunnel, "trial_vless", trial, raising=False)
+    monkeypatch.setattr(core.tunnel, "out_now", out_now)
+    monkeypatch.setattr(service, "threading",
+                        types.SimpleNamespace(Thread=worker, Event=threading.Event))
+    monkeypatch.setattr(probe, "trial_check", lambda *_a: ("up", "1 мс"))
+    monkeypatch.setattr(core, "_try_back", recovery)
+    monkeypatch.setattr(core, "_finish_test", lambda *_a, **_kw:
+                        sequential.append(1) or {"result": "up"})
+    monkeypatch.setattr(core, "_take_spare", lambda t, name, **_kw:
+                        taken.append(name) or {"ok": True})
+
+    core._mind_sides([], [])
+
+    assert taken == ["spare"]
+    assert sequential == ([1] if change else [])
+    assert core._conf_checks == {}
+    assert locked_reads == []
 
 
 def test_проверка_резерва_ограничена_бюджетом(monkeypatch):
@@ -1275,14 +1353,21 @@ def test_флаги_не_переключить_основной_остаётс�
     assert core._main_tried == frozenset({"t1"})
 
 
-def test_автоподключение_без_сети_ждёт_шлюз_и_повторяет(monkeypatch, wfp):
+@pytest.mark.parametrize("route_first", [False, True])
+def test_автоподключение_без_сети_ждёт_шлюз_и_повторяет(monkeypatch, wfp, route_first):
     """Служба стартует при загрузке раньше сети: 9 октября первая попытка упала
     на «нет маршрута по умолчанию», и VPN стоял выключенным до ручного включения."""
     core = _core(monkeypatch)
     core.tunnel.uplink = None
-    core.prober.set(iface=None, gw="")
+    _net(core, HOME if route_first else (None, ""))
+    addresses = []
+    monkeypatch.setattr(service.winnet, "iface_addrs", lambda _idx: addresses)
+    monkeypatch.setattr(service.winnet, "passes_traffic", lambda _idx: bool(addresses))
     core.server = types.SimpleNamespace(serve_forever=lambda: None)
     started = []
+    selections = []
+    monkeypatch.setattr(core, "_auto_select",
+                        lambda only: (selections.append(only) or "", "", None))
 
     def thread(target, kwargs=None, daemon=None):
         return types.SimpleNamespace(
@@ -1305,14 +1390,62 @@ def test_автоподключение_без_сети_ждёт_шлюз_и_п�
     target(**kwargs)
     assert wfp.rules == []
     state = _rounds(core, service.UPLINK_SETTLE * 3)
-    assert core.tunnel.starts == 1
+    assert core.tunnel.starts == 0
+    assert selections == []
+    assert core._retry_left == service.RECONNECT_TRIES
 
     core.tunnel.fail = False
     _net(core, HOME)
+    addresses.append("192.168.0.10")
     _rounds(core, 1, state)
 
-    assert core.tunnel.starts == 2
+    assert core.tunnel.starts == 1
+    assert selections == [""]
     assert core.tunnel.uplink == HOME
+
+
+def test_автоподключение_при_сбое_чтения_маршрута_не_запускает_пробу(monkeypatch, wfp):
+    core = _core(monkeypatch)
+    core.tunnel.uplink = None
+    monkeypatch.setattr(service.winnet, "route_status",
+                        lambda: (service.winnet.ROUTE_FAILED, None, ""))
+    selections = []
+    monkeypatch.setattr(core, "_auto_select",
+                        lambda only: (selections.append(only) or "", "", None))
+
+    reply = core._do_start(boot=True, auto=True, retries=service.RECONNECT_TRIES)
+
+    assert reply["error"] == service.tunnel.ROUTE_UNKNOWN
+    assert core.tunnel.starts == 0
+    assert selections == []
+    assert core._boot_pending == ""
+    assert core._retry_left == service.RECONNECT_TRIES
+
+
+@pytest.mark.parametrize(("boot", "temporary", "left"), [
+    (True, True, service.RECONNECT_TRIES),
+    (True, False, service.RECONNECT_TRIES - 1),
+    (False, True, service.RECONNECT_TRIES - 1),
+])
+def test_временный_dns_при_автозапуске_даёт_один_быстрый_повтор(
+        monkeypatch, boot, temporary, left):
+    core = _core(monkeypatch)
+    core.tunnel.uplink = None
+    _net(core, HOME)
+    monkeypatch.setattr(service, "RECONNECT_GAP", 10.0)
+    core.tunnel.fail = True
+    core.tunnel.start_dns_temporary = temporary
+
+    core._do_start(boot=boot, retries=service.RECONNECT_TRIES)
+    assert core.tunnel.starts == 1
+    assert core._retry_left == service.RECONNECT_TRIES
+
+    state = _rounds(core, 1)
+
+    assert core.tunnel.starts == 2
+    assert core._retry_left == left
+    _rounds(core, 2, state)
+    assert core.tunnel.starts == 2
 
 
 def test_старт_без_сети_не_держит_защиту_до_аплинка(monkeypatch, wfp, tmp_path):
@@ -1355,14 +1488,14 @@ def test_старт_без_сети_не_держит_защиту_до_апли
     target, kwargs = started[-1]
     assert kwargs["keep_guard"] is True
     target(**kwargs)
-    assert attempts == [""]
+    assert attempts == []
     assert core._retry_left
     assert not wfp.present()
 
     _net(core, HOME)
     _rounds(core, 1, (None, 0, 0.0))
 
-    assert attempts == ["", ""]
+    assert attempts == [""]
     assert wfp.present()
 
 
@@ -1487,7 +1620,7 @@ def test_startup_keeps_existing_guard_during_autostart(
     assert kwargs["keep_guard"] is True
     _net(core, (None, ""))
     assert target(**kwargs)["ok"] is False
-    assert attempts == [""]
+    assert attempts == []
     assert wfp.present() is (protection != "failing")
     if protection == "present":
         assert wfp.trace == []
@@ -1507,7 +1640,7 @@ def test_startup_keeps_existing_guard_during_autostart(
             assert [kind for kind, *_ in wfp.trace] == ["clear"]
         _net(core, HOME)
         _rounds(core, 2, state)
-        assert attempts == [""]
+        assert attempts == []
         assert not wfp.present()
         return
 
@@ -1516,7 +1649,7 @@ def test_startup_keeps_existing_guard_during_autostart(
     _net(core, HOME)
     _rounds(core, 1, state)
 
-    assert attempts == ["", ""]
+    assert attempts == [""]
     assert wfp.present()
     adds = [entry for entry in wfp.trace if entry[0] == "add"]
     assert any(action == killguard.BLOCK and count == 0

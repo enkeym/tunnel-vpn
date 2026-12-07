@@ -289,6 +289,23 @@ def test_основной_поднимается_на_лету_не_запасн
     assert [t["checking"] for t in st["tunnels"]] == [False, False]
 
 
+def test_смена_маршрута_скрывает_прежний_подтверждённый_адрес(monkeypatch):
+    core = _core(monkeypatch, up=True)
+    _quiet(monkeypatch, core)
+    _with_tunnels(monkeypatch, {"id": "home", "name": "Личный", "mode": "all"})
+    core.tunnel.main_id = "home"
+    core.prober.set(out=service.buildconfig.via_tag("home"), exit_state="tunnel",
+                    exit_ip="203.0.113.1", exit_is_peer=True, exit_city="Париж")
+    core.prober.new_route()
+
+    st = core._status()
+
+    assert st["link"]["kind"] == "checking"
+    assert (st["exit_state"], st["exit_ip"], st["exit_city"], st["exit_is_peer"]) == (
+        "unknown", "", "", False)
+    assert core.prober.snapshot()["exit_ip"] == "203.0.113.1"
+
+
 def test_статус_отдаёт_уровень_журнала_для_галочки_окна(monkeypatch):
     core = _core(monkeypatch, up=False)
     _quiet(monkeypatch, core)

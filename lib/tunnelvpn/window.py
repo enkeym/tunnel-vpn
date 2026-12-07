@@ -211,6 +211,7 @@ class Api:
         self._jobs = deque()
         self._jobs_lock = threading.Lock()
         self._jobs_running = False
+        self._pick_seq = {}
 
     # ------------------------------------------------------- приём из JS
 
@@ -221,21 +222,38 @@ class Api:
         return self._run(name, arg)
 
     def _run(self, name, arg):
+        pick = (name == "use_config" and isinstance(arg, dict)
+                and isinstance(arg.get("tunnel"), str) and type(arg.get("seq")) is int)
         try:
-            return self._dispatch(name, arg)
+            reply = self._dispatch(name, arg)
+            if not pick:
+                if name == "use_config":
+                    self._guard(reply)
+                    return None
+                return reply
         except ipc.NotRunning as exc:
-            self.js("failed", str(exc))
+            reply = {"ok": False, "error": str(exc)}
         except Exception as exc:                       # noqa: BLE001
-            self.js("failed", f"{name}: {exc}")
+            reply = {"ok": False, "error": f"{name}: {exc}"}
+        if pick:
+            self.js("configApplied", {"tunnel": arg["tunnel"], "seq": arg["seq"],
+                                      "reply": reply})
+        else:
+            self.js("failed", reply["error"])
         return None
 
     def _post(self, name, arg):
         with self._jobs_lock:
-            if name == "use_config" and self._jobs and isinstance(arg, dict):
-                last, previous = self._jobs[-1]
-                if (last == name and isinstance(previous, dict)
-                        and previous.get("tunnel") == arg.get("tunnel")):
-                    self._jobs.pop()
+            if name == "use_config" and isinstance(arg, dict):
+                tid, seq = arg.get("tunnel"), arg.get("seq")
+                if isinstance(tid, str) and type(seq) is int:
+                    if seq <= self._pick_seq.get(tid, 0):
+                        return
+                    self._pick_seq[tid] = seq
+                if self._jobs:
+                    last, previous = self._jobs[-1]
+                    if last == name and isinstance(previous, dict) and previous.get("tunnel") == tid:
+                        self._jobs.pop()
             self._jobs.append((name, arg))
             if self._jobs_running:
                 return
@@ -259,6 +277,8 @@ class Api:
             # Перезагруженная страница считает нажатия заново.
             with self._flip_lock:
                 self._flip_seq.clear()
+            with self._jobs_lock:
+                self._pick_seq.clear()
             try:
                 st = self.refresh()
             finally:
@@ -313,13 +333,13 @@ class Api:
             try:
                 reply = ipc.call("set-active", tunnel=arg["tunnel"], name=arg["name"],
                                  apply=True)
-                self._guard(reply)
-                needs_apply = "applied" not in reply
+                needs_apply = reply.get("ok") and "applied" not in reply
             finally:
                 if not needs_apply:
                     self.refresh(full=True)
             if needs_apply:
-                self._apply()
+                return self._apply()
+            return reply
         elif name == "set_enabled":
             # Вкл/выкл туннеля, основного тоже, — без прав, как выбор конфига; на
             # живой VPN переносит тот же _apply, что и сохранение правил. Те же
@@ -483,6 +503,12 @@ class Api:
             if not settings.repo_url(arg):
                 return {"ok": False, "error": "чужая ссылка → окно открывает только страницу TunnelVPN на GitHub"}
             return self._shell_open(arg)
+        elif name == "config_timing" and isinstance(arg, dict):
+            seq, elapsed = arg.get("seq"), arg.get("ms")
+            phase = {"reply": "до ответа", "confirmed": "до подтверждения трафика"}.get(
+                arg.get("phase") if isinstance(arg.get("phase"), str) else "")
+            if phase and type(seq) is int and type(elapsed) is int and elapsed >= 0:
+                self._log(f"смена конфига #{seq} {phase}: {elapsed / 1000:.3f} с")
         elif name in ("rendered", "jserror"):
             # Диагностика страницы. jserror приходит, когда упала отрисовка, —
             # без него исключение внутри WebView2 не видно вообще нигде.
@@ -548,6 +574,7 @@ class Api:
             if saved is not None:
                 saved(reply)
             self._guard(reply)
+            return reply
         finally:
             self.refresh(full=True)
 

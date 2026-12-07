@@ -28,11 +28,41 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import NamedTuple
 
 from . import buildconfig, killguard, paths, probe, proxy, tunnels, winnet
 
 KEEP_LOGS = 10
 PROXY_CHECK_WORKERS = 16
+
+
+class TrialLease:
+    def __init__(self):
+        self.cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._resources = contextlib.ExitStack()
+
+    def enter_context(self, resource):
+        with self._lock:
+            if not self.cancel.is_set():
+                return self._resources.enter_context(resource)
+        return None
+
+    def close(self):
+        with self._lock:
+            self.cancel.set()
+            self._resources.close()
+
+    def release(self):
+        with self._lock:
+            self._resources.close()
+
+
+class _TrialProcess(NamedTuple):
+    link: dict
+    process: subprocess.Popen
+    log_path: str
+    log_start: int
 
 # Потолок файла журнала: сверх него следующий запуск процесса пишет в новый.
 # Под трафиком sing-box пишет постоянно, свежий файл open_log продолжает — и
@@ -376,6 +406,7 @@ class Tunnel:
         tunnels.json. Пустой — тот, что там уже выбран.
         """
         self.start_route = ""
+        self.start_dns_temporary = False
         paths.ensure_dirs()
         try:
             data = tunnels.load()
@@ -476,6 +507,9 @@ class Tunnel:
                                      sources_snapshot=snapshot)
         except SystemExit as exc:
             # buildconfig сообщает об ошибках через sys.exit с текстом.
+            if self.cancel.is_set():
+                return CANCELLED
+            self.start_dns_temporary = isinstance(exc, buildconfig.TemporaryPeerDNS)
             return str(exc) or "не удалось собрать конфиг — проверьте conf\\*.conf"
         self.log(f"· фаза «buildconfig»: {time.monotonic() - built_at:.1f} с")
         if self.cancel.is_set():
@@ -852,8 +886,7 @@ class Tunnel:
         """
         tag = buildconfig.ep_tag(tid)
         try:
-            ep = buildconfig.endpoint(conf, tag, 1280, self.log,
-                                      net_dns=self._net_dns())
+            ep = self.trial_endpoint(tag, conf)
         except SystemExit as exc:
             self.log(f"!! проверка [{tag}]: {exc}")
             yield None, "конфиг не собирается"
@@ -864,8 +897,12 @@ class Tunnel:
                 ep["peers"][0]["address"]) as got:
             yield got
 
+    def trial_endpoint(self, tag, conf):
+        return buildconfig.endpoint(conf, tag, 1280, self.log,
+                                    net_dns=self._net_dns())
+
     @contextlib.contextmanager
-    def trial_vless(self, tid, profile):
+    def trial_vless(self, tid, profile, early=None):
         tag = buildconfig.ep_tag(tid)
         try:
             peer = buildconfig.peer_host(proxy.fields(profile)["server"], tag,
@@ -878,7 +915,7 @@ class Tunnel:
                 tid, f"проверка [{tag}]",
                 lambda link: buildconfig.side_config_vless(profile, link,
                                                            server=peer),
-                peer, isolated=True) as got:
+                peer, isolated=True, early=early) as got:
             yield got
 
     def check_proxies(self, profiles):
@@ -916,10 +953,46 @@ class Tunnel:
         return working
 
     @contextlib.contextmanager
-    def _trial_run(self, tid, label, config, peer="", isolated=False):
+    def _trial_run(self, tid, label, config, peer="", isolated=False, early=None):
         if not os.path.isfile(paths.SINGBOX):
             yield None, "нет sing-box — переустановите приложение"
             return
+        with contextlib.ExitStack() as cleanup:
+            resources = cleanup
+            if early is not None:
+                cleanup.callback(early.release)
+                resources = early
+            try:
+                trial = resources.enter_context(
+                    self._trial_process(tid, config, peer, isolated))
+            except OSError as exc:
+                self.log(f"!! {label}: {exc}")
+                yield None, "sing-box не запустился"
+                return
+            if trial is None:
+                yield None, CANCELLED
+                return
+            proc = trial.process
+            deadline = time.monotonic() + SIDE_WAIT
+            while proc.poll() is None and time.monotonic() < deadline:
+                if early is not None and early.cancel.is_set():
+                    break
+                if _port_open(trial.link["port"]):
+                    yield trial.link, ""
+                    return
+                if early is None:
+                    time.sleep(0.25)
+                elif early.cancel.wait(0.25):
+                    break
+            if early is not None and early.cancel.is_set():
+                yield None, CANCELLED
+                return
+            self.log(f"!! {label}: sing-box не открыл вход "
+                     f"(pid {proc.pid}): {_fatal_line(trial.log_path, trial.log_start)}")
+            yield None, "sing-box не запустился"
+
+    @contextlib.contextmanager
+    def _trial_process(self, tid, config, peer, isolated):
         with self._trials_lock:
             link = buildconfig.new_link()
             while link["port"] in self._trial_ports:
@@ -929,33 +1002,20 @@ class Tunnel:
         suffix = f"_{link['username']}" if isolated else ""
         path = os.path.join(paths.RUN, f"{prefix}{suffix}.json")
         uplink, route, proc, logfile = self.uplink, None, None, None
-        got = None, "sing-box не запустился"
         try:
-            try:
-                paths.ensure_dirs()
-                buildconfig.write_json(path, config(link))
-                if peer:
-                    route = self._trial_route_up(peer, uplink)
-                with self._trials_lock:
-                    logfile = self.open_log(prefix, suffix) if isolated else self.open_log(prefix)
-                    start = logfile.tell()
-                    proc = subprocess.Popen(
-                        [paths.SINGBOX, "run", "-c", path, "--disable-color"],
-                        cwd=paths.BIN, stdout=logfile, stderr=subprocess.STDOUT,
-                        creationflags=_NO_WINDOW)
-                    self._trials.add(proc.pid)
-                deadline = time.time() + SIDE_WAIT
-                while proc.poll() is None and time.time() < deadline:
-                    if _port_open(link["port"]):
-                        got = link, ""
-                        break
-                    time.sleep(0.25)
-                else:
-                    self.log(f"!! {label}: sing-box не открыл вход "
-                             f"(pid {proc.pid}): {_fatal_line(logfile.name, start)}")
-            except OSError as exc:
-                self.log(f"!! {label}: {exc}")
-            yield got
+            paths.ensure_dirs()
+            buildconfig.write_json(path, config(link))
+            if peer:
+                route = self._trial_route_up(peer, uplink)
+            with self._trials_lock:
+                logfile = self.open_log(prefix, suffix) if isolated else self.open_log(prefix)
+                start = logfile.tell()
+                proc = subprocess.Popen(
+                    [paths.SINGBOX, "run", "-c", path, "--disable-color"],
+                    cwd=paths.BIN, stdout=logfile, stderr=subprocess.STDOUT,
+                    creationflags=_NO_WINDOW)
+                self._trials.add(proc.pid)
+            yield _TrialProcess(link, proc, logfile.name, start)
         finally:
             _end(proc)
             with self._trials_lock:

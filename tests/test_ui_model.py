@@ -22,7 +22,7 @@ def _model(statuses):
         f"const CASES = {json.dumps(statuses, ensure_ascii=False)};",
         """const out = {};
 for (const [name, s] of Object.entries(CASES)) {
-  const m = model(s);
+  const m = model(s, s.pending);
   out[name] = {link: m.link, head: m.head.title, worst: m.worst,
                problems: m.problems.map(p => [p.kind, p.text]),
                ids: m.problems.map(p => p.id),
@@ -49,7 +49,20 @@ def _status(**over):
     return status
 
 
-def _card(status, tunnel):
+def test_заголовок_сразу_показывает_команду_и_дальше_ждёт_сеть():
+    cases = _model({
+        "start": _status(up=False, pending={"start": True}, last_error="прошлая ошибка"),
+        "starting": _status(up=False, busy="включаю"),
+        "waiting": _status(up=False, retrying=True),
+        "apply": _status(link={"kind": "tunnel"}, pending={"apply": True}),
+        "checking": _status(link={"kind": "checking"}),
+    })
+
+    assert [c["head"] for c in cases.values()] == [
+        "Подключаю…", "Подключаю…", "Жду сеть…", "Применяю…", "Проверяю…"]
+
+
+def _card(status, tunnel, action="cardState(tun, state, model(state))"):
     with open(os.path.join(JS, "model.js"), encoding="utf-8") as fh:
         model = fh.read()
     with open(os.path.join(JS, "cards.js"), encoding="utf-8") as fh:
@@ -60,17 +73,40 @@ def _card(status, tunnel):
         "const $ = () => el();",
         "const icon = () => el();",
         "const onRender = () => {};",
+        "const WANT = new Map();",
         model,
         cards,
         f"const state = {json.dumps(status, ensure_ascii=False)};",
         f"const tun = {json.dumps(tunnel, ensure_ascii=False)};",
-        "const m = model(state);",
-        "process.stdout.write(JSON.stringify(cardState(tun, state, m)));",
+        f"process.stdout.write(JSON.stringify({action}));",
     ])
     done = subprocess.run([NODE, "-"], input=script, capture_output=True,
                           text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
+
+
+def test_ожидание_применения_ограничено_и_поздний_ответ_не_возвращает_его():
+    result = _card(_status(), TUNNEL, """(() => {
+  const timers = [];
+  const sent = [];
+  global.LAST = state;
+  global.locked = () => false;
+  global.render = () => {};
+  global.send = (name, arg) => { sent.push({name, arg}); return Promise.resolve(); };
+  global.setTimeout = (fn, ms) => timers.push({fn, ms});
+
+  pickConf(tun, 'de.conf');
+  const before = cardState(tun, state, model(state));
+  const {ms} = timers[0] || {};
+  timers[0]?.fn();
+  configApplied({tunnel: tun.id, seq: sent[0].arg.seq, reply: {ok: true, route_gen: 12}});
+
+  return {before, ms, active: WANT.has(`pick:${tun.id}`), calls: sent.map(x => x.name)};
+})()""")
+
+    assert result == {"before": ["busy", "Применяю…"], "ms": 6000, "active": False,
+                      "calls": ["use_config"]}
 
 
 @pytest.mark.parametrize("kind, want", [

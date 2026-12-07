@@ -43,15 +43,15 @@ paths:
   {tunnel, clash})` → «Заменить» шлёт `set_enabled {…, replace: true}` → мешающие выключаются той же записью.
   CLI `replace` не шлёт — ему только `error`. `_clashing` зовут ещё `_add_config` (новый «по списку» в те
   же сети ложится `enabled: false`) и `_wake_all` (пересекающийся с уже включённым не включает).
-- `start` пишет флаги: `lib/tunnelvpn/service.py:handle` и автозапуск `Core.start` зовут `_do_start(wake=True)` →
+- `start` (`lib/tunnelvpn/service.py:handle`) и холодный автозапуск (`Core.start`, `boot=True`) → `_do_start(wake=True)` →
   `_wake_all`: нет включённого туннеля с конфигом — все «по списку» `enabled=true`, нет основного — `_promote`.
-  `_apply` и переподключение сторожа зовут без `wake`: иначе выключенный последним включился бы тем же
-  перезапуском. `start-only` {`tunnel`} (USER_OPS) → `_do_start(only=…)` → `_only`: включён один этот туннель
-  (нужен выбранный конфиг, живой VPN — отказ), не поднялся — `_restore_flags`; отправитель — `start_only` в
-  `window.py:_dispatch` (⏻ плитки, `startOnly` в `cards.js`). Отправители `start` (`window.py:_dispatch`,
-  `tray.py:on_toggle`, `cli.py:main`) флаги после
-  него видят только через статус; `lib/tunnelvpn/ui/js/topbar.js:paintButtons` при всех выключенных кнопку не гасит (`missing` из
-  `model.js:model` — только «конфигов нет»).
+  До автоподбора и sing-box автозапуск ждёт IPv4-шлюз и адрес без `169.254.*`; `_watch_once` продолжает
+  автоподключение без расхода повтора. Сбой чтения таблицы маршрутов — отдельная ошибка.
+  `_apply` и переподключение идут без `wake`: перезапуск не включает выключенный последним туннель.
+  `start-only` {`tunnel`} (USER_OPS) → `_do_start(only=…)` → `_only`: один туннель с конфигом, живой VPN — отказ,
+  не поднялся — `_restore_flags`. Отправитель: `start_only` (`cards.js:startOnly` → `window.py:_dispatch`).
+  Отправители `start` (`window.py:_dispatch`, `tray.py:on_toggle`, `cli.py:main`) видят флаги через статус.
+  `lib/tunnelvpn/ui/js/topbar.js:paintButtons` не гасит кнопку при всех выключенных (`model.js:model`: `missing` — «конфигов нет»).
 - `start`, `start-only`, `stop` и автозапуск → `lib/tunnelvpn/service.py:_command`: ждёт `lock` до `APPLY_WAIT`
   (не «уже идёт»); та же команда, что идёт (`_running.key`), — её ответ; выполняется последняя пришедшая
   (`_cmd`), опоздавшая — `{ok: True, cancelled: True}`. `stop` ставит `lib/tunnelvpn/tunnel.py:Tunnel.cancel` →

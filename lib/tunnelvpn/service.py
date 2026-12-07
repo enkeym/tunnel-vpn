@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 from . import (buildconfig, exports, forwardproxy, gateway, ipc, killguard,
                paths, probe, proxy, routelist, subscriptions, tunnel,
@@ -381,6 +382,8 @@ class Core:
     # Команда человека (start/stop) их отменяет: он уже решил сам.
     _retry_left = 0
     _retry_only = ""
+    _boot_pending = ""
+    _early_trial = None
     _main_tried = frozenset()
     # Номер последней команды человека и тот, что сторож видел в начале круга:
     # круг ждёт проверок по нескольку секунд, и решение, принятое до «Выключить»,
@@ -513,7 +516,8 @@ class Core:
             # когда шлюз появился, — то есть ждёт сеть.
             threading.Thread(target=self._do_start,
                              kwargs={"retries": RECONNECT_TRIES, "wake": True,
-                                     "auto": True, "keep_guard": keep_guard},
+                                     "auto": True, "keep_guard": keep_guard,
+                                     "boot": True},
                              daemon=True).start()
 
     def shutdown(self):
@@ -528,6 +532,7 @@ class Core:
         # Идущее включение бросает на следующем шаге, а не держит остановку до 30 с.
         self.tunnel.cancel.set()
         with self.lock:
+            self._cancel_early_trial()
             self._flush_paths()
             self.tunnel.stop()
             self._release_guard()
@@ -829,6 +834,9 @@ class Core:
         main_st = next((t for t in st["tunnels"]
                         if t["id"] == (main or {}).get("id")), None)
         st["link"] = {"kind": self._link(st, main_st), "gen": st["route_gen"]}
+        if st["link"]["kind"] == "checking":
+            st.update(exit_state="unknown", exit_is_peer=False, exit_ip="",
+                      exit_country="", exit_city="", exit_org="")
         st["version"] = paths.version()
         st["singbox"] = self._singbox_version()
         # Галочка «подробный журнал» в окне: set-log-level пишет, читать — любому.
@@ -1303,7 +1311,7 @@ class Core:
         return cls._singbox_cached
 
     def _do_start(self, profile="", reconnect=False, retries=0, wake=False, only="",
-                  failover=False, auto=False, keep_guard=False):
+                  failover=False, auto=False, keep_guard=False, boot=False):
         """Поднимает туннель (_start_locked). Переподключение сторожа берёт
         замок без ожидания: занято — значит, человек или правка уже делают своё.
         Команда человека и автозапуск — через _command."""
@@ -1313,7 +1321,7 @@ class Core:
                 lambda: self._start_locked(profile, retries=retries, wake=wake,
                                            only=only, failover=failover,
                                            auto=auto, keep_guard=keep_guard,
-                                           fresh=True))
+                                           fresh=True, boot=boot))
         if not self.lock.acquire(blocking=False):
             return {"ok": False, "error": f"уже идёт: {self.busy or 'операция'}"}
         try:
@@ -1370,7 +1378,8 @@ class Core:
             self.lock.release()
 
     def _start_locked(self, profile="", reconnect=False, retries=0, wake=False, only="",
-                      failover=False, keep_guard=False, auto=False, fresh=False):
+                      failover=False, keep_guard=False, auto=False, fresh=False,
+                      boot=False):
         """Поднимает туннель; замок уже взят. reconnect — сначала снять текущий:
         без этого start принял бы живой процесс за «уже работает» и ничего не
         сделал. retries — сколько повторов взвести, если не поднимется. Взводим
@@ -1388,9 +1397,11 @@ class Core:
                 return {"ok": False, "error": "служба останавливается"}
             if reconnect and self._round_human != self._human:
                 return {"ok": False, "error": "человек уже решил сам"}
+            self._cancel_early_trial()
             if not reconnect:
                 self._retry_left = 0
                 self._retry_only = ""
+                self._boot_pending = ""
             if not self._any_conf():
                 # Свежая установка: трей на первом запуске (_bring_up) и автоподключение
                 # жмут «Включить» сами. Включать нечего — это не сбой: с last_error окно
@@ -1442,6 +1453,13 @@ class Core:
                     was, err = self._only(only)
             else:
                 err = self._wake_all() if wake else ""
+            if boot and not err and self.tunnel.uplink is None:
+                route, iface, _ = winnet.route_status()
+                if route == winnet.ROUTE_FAILED:
+                    err = tunnel.ROUTE_UNKNOWN
+                elif route == winnet.ROUTE_NONE or iface is None or not winnet.iface_addrs(iface):
+                    self._boot_pending = "route" if retries else ""
+                    err = tunnel.NO_ROUTE
             if (auto and not err and not profile and not reconnect
                     and self.tunnel.uplink is None):
                 picked, auto_err, auto_was = self._auto_select(only)
@@ -1461,12 +1479,16 @@ class Core:
                 if picked:
                     self.log(f"→ автоподбор профиля: «{picked}» отвечает")
             start_route = ""
+            temporary_dns = False
             if fresh and self.tunnel.uplink is None:
                 # Ручное включение после простоя — новый сеанс: DoH пробуем снова.
                 self._reset_dns_fallback()
             if not err:
+                if boot:
+                    self.log("→ начинаю автоподключение")
                 err = self.tunnel.start(profile)
                 start_route = getattr(self.tunnel, "start_route", "")
+                temporary_dns = getattr(self.tunnel, "start_dns_temporary", False)
             if err and only and was is not None and start_route:
                 self._restore_flags(was)
                 if start_route == winnet.ROUTE_NONE:
@@ -1501,6 +1523,8 @@ class Core:
                 self.log(f"!! {err} (за {took:.1f} с)")
                 if retries:
                     self._retry_left = retries
+                    if boot and temporary_dns:
+                        self._boot_pending = "dns"
                 # Наполовину поднятое состояние опаснее выключенного: маршруты
                 # уже могли встать. Убираем за собой сразу, а не ждём человека.
                 self.tunnel.stop()
@@ -1679,6 +1703,7 @@ class Core:
         отказ — полный перезапуск тут же: правка уже наполовину на VPN.
         Удалён последний конфиг — VPN выключается (empty): включать нечего, и это
         не сбой — окно говорит «Добавьте конфиг», а не ошибку NO_CONFS."""
+        self._cancel_early_trial()
         if self.tunnel.uplink is None:
             return {"ok": True, "applied": "off"}
         if not self._any_conf(enabled_only=True):
@@ -1745,8 +1770,10 @@ class Core:
     def _stop_locked(self, release_guard=False, probe=True):
         """Снимает туннель; замок уже взят."""
         try:
+            self._cancel_early_trial()
             self._retry_left = 0
             self._retry_only = ""
+            self._boot_pending = ""
             self._spare_due = 0.0
             self._spare_cmd = 0
             self._manual_until = 0.0
@@ -1918,6 +1945,7 @@ class Core:
             if had:                       # туннель уже подняли — повторы не нужны
                 self._retry_left = 0
                 self._retry_only = ""
+                self._boot_pending = ""
             elif time.monotonic() >= retry_at:
                 iface, gateway = winnet.default_route()
                 ready = bool(gateway) and self._uplink_ready(iface)
@@ -1929,6 +1957,16 @@ class Core:
                     if (self._round_human != self._human
                             or self.tunnel.cancel.is_set()
                             or self.prober.stop_event.is_set()):
+                        return None, 0, retry_at
+                    if self._boot_pending:
+                        boot = self._boot_pending == "route"
+                        self.log("→ аплинк готов для автоподключения" if boot else
+                                 "→ повторяю автоподключение после временного сбоя DNS")
+                        self._start_locked(retries=self._retry_left, wake=boot,
+                                           auto=boot, keep_guard=self._guard_on(),
+                                           fresh=boot, boot=boot)
+                        retry_at = (0.0 if self._boot_pending
+                                    else time.monotonic() + RECONNECT_GAP)
                         return None, 0, retry_at
                     # Не ниже нуля: «Выключить» между проверкой и уменьшением обнуляет
                     # счётчик, и -1 взводил бы повторы без конца.
@@ -2227,19 +2265,28 @@ class Core:
         if main and out not in buildconfig.AWAY_TAGS and main.tid in self._kicked:
             out = self._confirm_back(main, out)
         forced_failed = False
+        prepared = None
         if main and out in buildconfig.AWAY_TAGS and main.alive():
             force = (main.tid in self._kicked
                      and self._back_forced.get(main.tid) != main.started)
             if force:
                 self._back_forced = {**self._back_forced, main.tid: main.started}
-                out, carries = self._try_back(main, out, RETRY_BACK_BUDGET)
+                with self._prepare_spare(main, out) as result:
+                    out, carries = self._try_back(main, out, RETRY_BACK_BUDGET)
+                    if carries is False and result is not None:
+                        try:
+                            prepared = result.get_nowait()
+                        except queue.Empty:
+                            pass
                 forced_failed = carries is False
             else:
                 out, carries = self._try_back(main, out)
         # Перезапуск не помог: вероятнее лежит сервер, а не процесс.
         if (main and out in buildconfig.AWAY_TAGS and main.tid in self._kicked
-                and (carries is False or not main.alive()) and self._fallback(main)):
-            return
+                and (carries is False or not main.alive())):
+            opts = {"prepared": prepared} if prepared is not None else {}
+            if self._fallback(main, **opts):
+                return
         self.prober.set(out=out)
         silent = (main is not None and main.alive()
                   and self._silent_main(main, out))
@@ -2484,6 +2531,7 @@ class Core:
                 return out, None
             self._back_at = now + BACK_EVERY
             deadline = now
+        opts = {"deadline": deadline} if budget else {}
         tag = buildconfig.via_tag(main.tid)
         if budget:
             self.log(f"→ проверяю прежний путь после перезапуска: до "
@@ -2493,7 +2541,7 @@ class Core:
             if budget:
                 timeout_ms = max(
                     100, min(3000, int(max(deadline - now, 0.5) * 1000)))
-            ms = self.tunnel.delay(tag, timeout_ms=timeout_ms)
+            ms = self.tunnel.delay(tag, timeout_ms=timeout_ms, **opts)
             if ms is not None:
                 now = time.monotonic()
                 if budget and now < self._back_at:
@@ -2512,19 +2560,27 @@ class Core:
                         or self.prober.stop_event.is_set()
                         or self.prober.route_gen() != gen
                         or main is not self.tunnel.main
-                        or self.tunnel.out_now() != out):
+                        or self.tunnel.out_now(**opts) != out):
                     self._mark("возврат отменён", began,
                                "команда, маршрут или выход изменились")
                     return out, None
-                if not self.tunnel.set_out(tag) and self.tunnel.out_now() != tag:
-                    actual = self.tunnel.out_now()
-                    if actual != out:
-                        self.prober.set(out=actual, exit_state="unknown",
-                                        exit_is_peer=False)
-                    self.log("!! не удалось вернуть выход на основной — "
-                             "оставляю защиту")
-                    self._mark("возврат не удался", began, actual)
-                    return actual, False
+                self._cancel_early_trial()
+                if (self._round_human != self._human or self.tunnel.cancel.is_set()
+                        or self.prober.stop_event.is_set() or self.prober.route_gen() != gen):
+                    return out, None
+                if not self.tunnel.set_out(tag, **opts):
+                    actual = self.tunnel.out_now(**opts)
+                    if budget and not actual:
+                        self._mark("возврат не подтверждён", began, "выход неизвестен")
+                        return out, None
+                    if actual != tag:
+                        if actual != out:
+                            self.prober.set(out=actual, exit_state="unknown",
+                                            exit_is_peer=False)
+                        self.log("!! не удалось вернуть выход на основной — "
+                                 "оставляю защиту")
+                        self._mark("возврат не удался", began, actual)
+                        return actual, False
                 self.prober.set(out=tag, exit_state="unknown", exit_is_peer=False)
                 self.log(f"→ «{main.title}» отвечает (проверка за {ms} мс) — "
                          f"выход снова через него, жду проверку")
@@ -2532,6 +2588,9 @@ class Core:
                 self.prober.remeasure()
                 self._back_wait = time.monotonic() + BACK_CONFIRM
                 return tag, None
+            if (self._round_human != self._human or self.tunnel.cancel.is_set()
+                    or self.prober.stop_event.is_set() or self.prober.route_gen() != gen):
+                return out, None
             now = time.monotonic()
             if now >= deadline:
                 if budget:
@@ -2540,13 +2599,95 @@ class Core:
                 self._mark("возврат не подтверждён", began,
                            f"бюджет {budget:.0f} с" if budget else "проверка")
                 return out, False
-            if (self._round_human != self._human or self.tunnel.cancel.is_set()
-                    or self.prober.stop_event.is_set()):
-                return out, None
             if self.tunnel.cancel.wait(min(probe.SETTLE_PAUSE, deadline - now)):
                 return out, None
 
-    def _fallback(self, side):
+    def _cancel_early_trial(self):
+        trial = self._early_trial
+        if trial is not None:
+            trial.close()
+
+    @contextlib.contextmanager
+    def _prepare_spare(self, side, out):
+        now = time.monotonic()
+        if now < self._manual_until or now < self._fallback_at.get(side.tid, 0.0):
+            yield None
+            return
+        t, names = self._spares(side.tid)
+        names = self._spare_order(side.tid, names)
+        if not t or not names or not self._last_up_here(t, names[0]):
+            yield None
+            return
+        gen, uplink = self.prober.route_gen(), self.tunnel.uplink
+        command, human, started = self._cmd, self._human, side.started
+        lease = tunnel.TrialLease()
+        result = queue.SimpleQueue()
+        name, proto = names[0], t.get("proto", "wg")
+        stamp = self._conf_stamp(side.tid, name, proto)
+
+        def current():
+            return (self._cmd == command and self._human == human
+                    and self._round_human == human and self.prober.route_gen() == gen
+                    and not self.prober.stop_event.is_set()
+                    and not self.tunnel.cancel.is_set()
+                    and self.tunnel.uplink == uplink and self.tunnel.main is side
+                    and side.started == started and side.alive())
+
+        def prepare():
+            try:
+                if not current() or lease.cancel.is_set():
+                    return
+                if proto != "vless":
+                    conf = _read_conf(side.tid, name)
+                    if conf is not None:
+                        self.tunnel.trial_endpoint(buildconfig.ep_tag(side.tid), conf)
+                    return
+                data = subscriptions.load()
+                profile = subscriptions.find_profile(data, name)
+                if profile is None or self._side_with_profile(profile) or not current():
+                    return
+                auto = {p["id"]: p["fingerprint"] for p in self._auto_profiles(t, data)} or None
+                if (auto is not None and name not in auto
+                        or stamp != self._conf_stamp(side.tid, name, proto)):
+                    return
+                with self.tunnel.trial_vless(side.tid, profile, early=lease) as (link, error):
+                    if error or lease.cancel.is_set() or not current():
+                        return
+                    checked, _ = probe.trial_check(link, True, "", "")
+                if checked != "up" or lease.cancel.is_set() or not current():
+                    return
+
+                def matches(expected, candidate, version, policy, observed_out):
+                    return (expected == t and candidate == name and version == stamp
+                            and policy == auto and observed_out == out and current())
+
+                result.put(matches)
+                self._mark("ранняя проверка резерва", now, "отвечает")
+            except SystemExit as exc:
+                self.log(f"!! подготовка резерва: {exc}")
+            except Exception:
+                self.log(f"!! подготовка резерва: {traceback.format_exc()}")
+
+        if not self.lock.acquire(blocking=False):
+            yield None
+            return
+        try:
+            registered = current()
+            if registered:
+                self._early_trial = lease
+        finally:
+            self.lock.release()
+        if not registered:
+            yield None
+            return
+        try:
+            threading.Thread(target=prepare, daemon=True).start()
+            yield result
+        finally:
+            lease.close()
+            self._early_trial = None
+
+    def _fallback(self, side, prepared=None):
         """Туннель side не везёт и после перезапуска сторожем — остальные
         его конфиги по порядку (_spares) проверяются временным sing-box, первый
         ответивший становится активным (_take_spare). True — переключились, круг
@@ -2565,25 +2706,31 @@ class Core:
         if t is None:
             return False
         recovered = False
+        observed_out = ""
 
         def cancelled():
-            nonlocal recovered
+            nonlocal recovered, observed_out
             if (self._round_human != self._human or self.prober.stop_event.is_set()
                     or self.tunnel.cancel.is_set()):
                 return True
-            out = self.tunnel.out_now()
-            if side is self.tunnel.main and side.alive() and out in buildconfig.AWAY_TAGS:
-                out, _ = self._try_back(side, out)
-                recovered = out not in buildconfig.AWAY_TAGS
+            observed_out = self.tunnel.out_now()
+            if (side is self.tunnel.main and side.alive()
+                    and observed_out in buildconfig.AWAY_TAGS):
+                observed_out, _ = self._try_back(side, observed_out)
+                recovered = observed_out not in buildconfig.AWAY_TAGS
             return recovered
+
+        def matches(expected, name, stamp, policy):
+            return prepared(expected, name, stamp, policy, observed_out)
 
         if cancelled():
             return recovered
         if names:
             self.log(f"!! «{side.title}» не везёт и после перезапуска — пробую запасные "
                      f"конфиги: {', '.join(names)}")
+            opts = {"prepared": matches} if prepared is not None else {}
             result = self._try_spares_marked(
-                side.tid, self._take_spare, cancelled, len(names))
+                side.tid, self._take_spare, cancelled, len(names), **opts)
         else:
             result = {"ok": False,
                       "error": f"Нет запасных конфигов туннеля «{t['name']}»"}
@@ -2600,10 +2747,11 @@ class Core:
             return self._failover_main(verify=True) is not None
         return False
 
-    def _try_spares_marked(self, tid, take, cancelled, count):
+    def _try_spares_marked(self, tid, take, cancelled, count, prepared=None):
         began = time.monotonic()
         self._mark("перебор начат", began, f"кандидатов {count}", src=True)
-        result = self._try_spares(tid, take, cancelled)
+        opts = {"prepared": prepared} if prepared is not None else {}
+        result = self._try_spares(tid, take, cancelled, **opts)
         if result["ok"]:
             self._mark("резерв применён", began)
         elif result.get("cancelled"):
@@ -2612,7 +2760,14 @@ class Core:
             self._mark("перебор исчерпан", began)
         return result
 
-    def _try_spares(self, tid, take, cancelled):
+    def _spare_order(self, tid, names):
+        last = self._spares_next.get(tid)
+        if last in names:
+            at = names.index(last)
+            return names[at + 1:] + names[:at + 1]
+        return names
+
+    def _try_spares(self, tid, take, cancelled, prepared=None):
         try:
             with tunnels.LOCK, subscriptions.LOCK:
                 data = tunnels.load()
@@ -2636,10 +2791,7 @@ class Core:
         deadline = time.monotonic() + limit_budget
         tries = 0
         last_checked = None
-        last = self._spares_next.get(tid)
-        if last in names:
-            at = names.index(last)
-            names = names[at + 1:] + names[:at + 1]
+        names = self._spare_order(tid, names)
 
         def policy_changed():
             if auto is None:
@@ -2669,21 +2821,26 @@ class Core:
                 return {"ok": False, "cancelled": True}
             stamp = self._conf_stamp(tid, name, proto)
             result = tests.get(name, {}).get("result")
-            if result != "up":
-                tries += 1
-                last_checked = name
-                result = self._finish_test(t, name, alone=True)["result"]
-            current, _ = self._spares(tid)
-            if (cancelled() or current != expected
-                    or stamp != self._conf_stamp(tid, name, proto)
-                    or policy_changed()):
-                return {"ok": False, "cancelled": True}
-            if auto is not None and time.monotonic() >= deadline:
-                remember_progress()
-                return {"ok": False, "cancelled": True}
-            if result == "up":
-                applied = (take(current, name, auto=auto) if auto is not None
-                           else take(current, name))
+            opts = {"auto": auto} if auto is not None else {}
+            applied = None
+            if (result != "up" and name == names[0] and prepared is not None
+                    and prepared(expected, name, stamp, auto)):
+                applied = take(current, name, prepared=prepared, **opts)
+            if applied is None or applied.get("stale_preparation"):
+                if result != "up":
+                    tries += 1
+                    last_checked = name
+                    result = self._finish_test(t, name, alone=True)["result"]
+                current, _ = self._spares(tid)
+                if (cancelled() or current != expected
+                        or stamp != self._conf_stamp(tid, name, proto)
+                        or policy_changed()):
+                    return {"ok": False, "cancelled": True}
+                if auto is not None and time.monotonic() >= deadline:
+                    remember_progress()
+                    return {"ok": False, "cancelled": True}
+                applied = take(current, name, **opts) if result == "up" else None
+            if applied is not None:
                 if applied["ok"] or not applied.get("retry"):
                     if applied["ok"]:
                         with self._cmd_lock:
@@ -2800,7 +2957,7 @@ class Core:
             return False
         return self.prober.check_one(tid, self.tunnel.delay)[0] in ("up", "none")
 
-    def _take_spare(self, t, name, locked=False, auto=None):
+    def _take_spare(self, t, name, locked=False, auto=None, prepared=None):
         """Ответивший запасной name — активным и на живой VPN как правка человека
         (_apply_locked), затем выход снова через основной (_try_back без паузы).
         Под замком без ожидания, как перезапуск сторожа: занято или человек уже
@@ -2821,10 +2978,13 @@ class Core:
                     data = tunnels.load()
                     nt = tunnels.find(data, t["id"])
                     fresh = {}
-                    if auto is not None and nt is not None:
+                    if nt is not None and (auto is not None or prepared is not None):
                         sub_data = subscriptions.load()
                         fresh = {p["id"]: p["fingerprint"]
                                  for p in self._auto_profiles(nt, sub_data)}
+                    if prepared is not None and not prepared(
+                            nt, name, self._conf_stamp(t["id"], name, proto), fresh or None):
+                        return {"ok": False, "stale_preparation": True}
                     if (nt is not None
                             and (nt.get("active") or "") == (t.get("active") or "")
                             and (auto is None or (fresh == auto and name in fresh))
@@ -4130,24 +4290,33 @@ class Core:
         return {"ok": True, "tunnel": dst["id"], "name": name}
 
     def _switch_active(self, name, tid):
+        queued = time.monotonic()
         if not self.lock.acquire(timeout=APPLY_WAIT):
+            self._mark("ожидание смены конфига", queued, "занято")
             return {"ok": False, "error": f"уже идёт: {self.busy or 'операция'}"}
+        began = time.monotonic()
+        self._mark("ожидание смены конфига", queued)
+        applied = False
         try:
             with tunnels.LOCK:
                 selected = self._set_active(name, tunnel=tid, with_previous=True)
             if not selected["ok"]:
                 return selected
             previous = selected.pop("previous")
-            applied = False
             try:
                 reply = self._apply_locked()
-                applied = reply["ok"]
-                return {**selected, **reply} if applied else reply
+                applied = reply["ok"] and not reply.get("cancelled")
+                if not applied:
+                    return reply
+                if reply.get("applied") == "full" or tid in reply.get("restarted", ()):
+                    reply["route_gen"] = self.prober.route_gen()
+                return {**selected, **reply}
             finally:
                 if not applied:
                     self._restore_active(previous, name)
         finally:
             self.lock.release()
+            self._mark("смена конфига", began, "готово" if applied else "не применено")
 
     def _set_active(self, name, tunnel="", kind="", *, with_previous=False):
         """Делает name активным конфигом туннеля; '' — снять выбор."""

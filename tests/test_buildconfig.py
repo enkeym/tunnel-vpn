@@ -1758,3 +1758,25 @@ def test_фаза_dns_пира_называет_источник_без_адре
     [public] = [line for line in said if "фаза «DNS пира»" in line]
     assert "публичный DNS" in public
     assert "198.51.100.7" not in public
+
+
+@pytest.mark.parametrize(("answer", "temporary"), [
+    (socket.gaierror(socket.EAI_AGAIN, "попробуйте ещё раз"), True),
+    (socket.gaierror(socket.EAI_NONAME, "имя не найдено"), False),
+    ("127.0.0.1", False),
+])
+def test_сбой_dns_пира_отличает_временную_ошибку(monkeypatch, answer, temporary):
+    def getaddrinfo(*args):
+        if isinstance(answer, OSError):
+            raise answer
+        return [(None, None, None, None, (answer,))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(buildconfig.winnet, "resolve4_via", lambda *a, **k: "")
+    monkeypatch.setattr(buildconfig, "_cached_peer", lambda *a: "")
+    monkeypatch.setattr(buildconfig, "_known_peer_ips", lambda: {})
+
+    with pytest.raises(SystemExit, match="не удалось резолвить") as error:
+        buildconfig.resolve_peer("vpn.example", "main", lambda _: None)
+
+    assert (type(error.value) is not SystemExit) is temporary

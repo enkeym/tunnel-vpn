@@ -57,7 +57,8 @@ paths:
   успех не попадают в новый маршрут.
 - `check_gen`/`check_at` — `lib/tunnelvpn/probe.py:Prober._slow_guarded`: поколение и монотонное время
   завершения сетевой проверки; пишутся только для того же `route_gen`. По ним `_status` отличает свежий
-  результат от протухшего (`checking`), не выдавая старый успех за действующий.
+  результат от протухшего (`checking`). Пока `link.kind` равен `checking`, публичный статус скрывает
+  прежние `exit_state`, IP и сведения об адресе; внутренний снимок пробера остаётся доступен службе.
 - `job` — текущая фоновая задача (реестр `lib/tunnelvpn/service.py:_job_start`/`_job_progress`/`_job_finish`,
   отдаёт `_job_now`) → `paintJob`/`jobRunningText` в `lib/tunnelvpn/ui/js/topbar.js`. Проверка ссылок: `done`,
   `total`, `added`, `failed`, `problems`. Amnezia Premium: `mode: "amnezia_single"`, фаза `phase` («выдача»,
