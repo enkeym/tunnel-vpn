@@ -892,7 +892,7 @@ class Prober:
 
     def run(self):
         was_up = False
-        want_slow = False
+        first_check_due = False
         while not self.stop_event.is_set():
             try:
                 self.probe_fast()
@@ -901,19 +901,10 @@ class Prober:
             s = self.snapshot()
             up = is_up(s)
             prev_up = was_up
-
-            # Сетевая проверка — один раз на подъём туннеля, дальше только
-            # check_now. До подъёма мерить выход наружу бессмысленно: получим
-            # свой реальный адрес, как будто туннель не работает.
-            if up and (not was_up or self._remeasure.is_set()):
-                self._remeasure.clear()
-                want_slow = True
-            elif up and self._net_stale():
-                want_slow = True
             was_up = up
 
             if not up:
-                want_slow = False
+                first_check_due = False
                 self.set(exit_ip="", corp_ip="", corp_http="", v6_leak="",
                          exit_is_peer=False, exit_state="unknown")
                 if prev_up:
@@ -921,13 +912,14 @@ class Prober:
                 self._forget_checks()
                 self._dns_reset()
             else:
+                first_check_due = first_check_due or not prev_up
+                want_slow = first_check_due or self._remeasure.is_set() or self._net_stale()
+                self._remeasure.clear()
                 self._tun_dns()
-            if up and want_slow and self._take_slow():
-                # Занято — ответ той проверки мерил прошлый туннель (она шла
-                # во время переподключения): ждём её конца и меряем заново.
-                want_slow = False
-                threading.Thread(target=self._slow_guarded,
-                                 daemon=True).start()
+                if want_slow and self._take_slow(if_stale=not first_check_due):
+                    first_check_due = False
+                    threading.Thread(target=self._slow_guarded,
+                                     daemon=True).start()
             self.write_status()
             self._wake.wait(FAST_EVERY)
             self._wake.clear()
@@ -1012,10 +1004,12 @@ class Prober:
             if tid in checks:
                 self.st["checks"] = {k: c for k, c in checks.items() if k != tid}
 
-    def _take_slow(self):
+    def _take_slow(self, *, if_stale=False):
         """Занимает сетевую проверку. False — она уже идёт."""
         with self._slow_gate:
             if self.slow_busy.is_set():
+                return False
+            if if_stale and not self._net_stale():
                 return False
             # Номер — раньше флага: кто увидел флаг, видит и номер этой проверки.
             self._seq += 1

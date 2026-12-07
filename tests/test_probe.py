@@ -115,6 +115,40 @@ def _stop_loop(p, loop):
     _wait(lambda: not p.slow_busy.is_set())
 
 
+@pytest.mark.parametrize("route_changed, expected", [(False, [0]), (True, [0, 1])])
+def test_занятый_круг_не_ставит_лишнюю_сетевую_проверку(monkeypatch, route_changed, expected):
+    p = probe.Prober()
+    p.set(tun=True, r_low=True)
+    pending, checked = [], []
+    rounds = 0
+
+    def slow():
+        checked.append(p.route_gen())
+        if route_changed and len(checked) == 1:
+            p.remeasure()
+
+    def advance(_timeout):
+        nonlocal rounds
+        rounds += 1
+        if rounds in (3, 4) and pending:
+            pending.pop(0)()
+        if rounds == 5:
+            p.stop()
+
+    monkeypatch.setattr(p, "probe_fast", lambda: None)
+    monkeypatch.setattr(p, "_tun_dns", lambda: None)
+    monkeypatch.setattr(p, "probe_slow", slow)
+    monkeypatch.setattr(p, "write_status", lambda: None)
+    monkeypatch.setattr(p._wake, "wait", advance)
+    monkeypatch.setattr(probe.threading, "Thread", lambda target, daemon:
+                        types.SimpleNamespace(start=lambda: pending.append(target)))
+
+    p.run()
+
+    assert checked == expected
+    assert not pending and p.net_fresh()
+
+
 def test_сетевая_проверка_один_раз_на_подъёме_а_не_по_расписанию(monkeypatch):
     net = {"up": True}
     calls = []

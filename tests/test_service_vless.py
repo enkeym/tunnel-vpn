@@ -1594,7 +1594,7 @@ def _failover_core(monkeypatch, *links):
     tid = reply["tunnel"]
     core.tunnel.main = types.SimpleNamespace(tid=tid)
     core.tunnel.sides = []
-    monkeypatch.setattr(core, "_spare_works", lambda tid_: False)
+    monkeypatch.setattr(core, "_spare_works", lambda tid_, **kwargs: False)
     return core, reply, tid
 
 
@@ -1663,7 +1663,7 @@ def test_ручной_выбор_во_время_проверки_резерва
     second = subscriptions.list_profiles(reply["subscription"])[1]
     calls, taken = [], []
 
-    def spare_works(tid_):
+    def spare_works(tid_, **kwargs):
         core.handle("set-active", {"tunnel": tid, "name": second["id"]}, True)
         return False
     monkeypatch.setattr(core, "_spare_works", spare_works)

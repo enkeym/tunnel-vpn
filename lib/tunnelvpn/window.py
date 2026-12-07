@@ -49,6 +49,7 @@ WEBVIEW_DIED_SHOWN = 5
 # спрятанным или на виду, каким было это.
 DPI_CHANGED = 6
 DPI_CHANGED_SHOWN = 7
+DPI_RETRY_ENV = "TUNNELVPN_DPI_RETRY"
 # Сколько ждём после события смены экрана, прежде чем спросить DPI: событие
 # приходит раньше, чем Windows доделывает переключение.
 DPI_SETTLE = 1.0
@@ -1494,10 +1495,13 @@ def _present(window, api):
         window.show()
         api.js("paintAck")
         api.painted.wait(PAINT_WAIT)
+        if api.hidden:
+            return False
     _unpark(window, api)
     if not parked:
         window.show()
     _to_front(window)
+    return not api.hidden
 
 
 def _unpark(window, api):
@@ -1600,6 +1604,7 @@ def _hide_on_close(window, api):
         args.Cancel = True
         api.hidden = True
         window.native.Hide()
+        api.painted.set()
 
     window.native.FormClosing += closing
 
@@ -1674,14 +1679,14 @@ def _primary_dpi():
             user32.SetThreadDpiAwarenessContext(old)
 
 
-def _dpi_exit(system, start, now, api):
+def _dpi_exit(system, start, now, api, *, allow_start_mismatch=False):
     """Код выхода на смену масштаба; None — окно рисуется верно.
 
     system — застывший DPI процесса, start — DPI экрана на запуске окна, now —
     сейчас. Расходились уже на запуске (Windows не дал новому процессу свежий
     DPI) — тот же масштаб перезапуском не лечится и крутил бы перезапуски.
     """
-    if now is None or now == start or now == system:
+    if not system or not now or now == system or (now == start and not allow_start_mismatch):
         return None
     return DPI_CHANGED if api.hidden else DPI_CHANGED_SHOWN
 
@@ -1701,25 +1706,49 @@ def _watch_dpi(api):
         api._log(f"не слежу за масштабом экрана: {exc}")
         return
 
-    def check():
-        try:
-            now = _primary_dpi()
-        except Exception as exc:                           # noqa: BLE001
-            api._log(f"DPI экрана не узнать: {exc}")
-            return
-        code = _dpi_exit(system, start, now, api)
-        if code is not None:
-            api._log(f"масштаб экрана сменился: DPI окна {system}, экрана {now} — "
-                     f"окно выходит с кодом {code}")
-            os._exit(code)
+    retry = os.environ.get(DPI_RETRY_ENV) == "1"
+    pending = False
+    reported = False
+    lock = threading.Lock()
 
-    def changed(_sender, _args):
-        timer = threading.Timer(DPI_SETTLE, check)
+    def schedule(final):
+        timer = threading.Timer(DPI_SETTLE, lambda: check(final))
         timer.daemon = True
         timer.start()
 
+    def check(final):
+        nonlocal pending, reported
+        with lock:
+            try:
+                now = _primary_dpi()
+            except Exception as exc:                       # noqa: BLE001
+                api._log(f"DPI экрана не узнать: {exc}")
+                now = None
+            code = _dpi_exit(system, start, now, api, allow_start_mismatch=not retry)
+            if code is not None:
+                api._log(f"масштаб экрана: DPI окна {system}, экрана {now} — "
+                         f"окно выходит с кодом {code}")
+                os._exit(code)
+                return
+            if retry and final and system and now and now == start and now != system and not reported:
+                reported = True
+                api._log(f"DPI окна {system}, экрана {now} — после перезапуска расходятся")
+            if final:
+                pending = False
+        if not final:
+            schedule(final=True)
+
+    def changed(_sender, _args):
+        nonlocal pending
+        with lock:
+            if pending:
+                return
+            pending = True
+        schedule(final=False)
+
     SystemEvents.DisplaySettingsChanged += changed
     SystemEvents.UserPreferenceChanged += changed
+    changed(None, None)
 
 
 def _listen_drop(window, api):
@@ -1803,7 +1832,12 @@ def _to_front(window):
         form = window.native
         hwnd = form.Handle.ToInt32()
         user32, kernel32 = _user32()
-        form.Invoke(Action(lambda: _raise(hwnd, user32, kernel32)))
+
+        def raise_visible():
+            if form.Visible:
+                _raise(hwnd, user32, kernel32)
+
+        form.Invoke(Action(raise_visible))
     except Exception:                                      # noqa: BLE001
         pass
 
@@ -1830,7 +1864,8 @@ def _show(window, api):
             timer.start()
             return
     api.cold = False
-    _present(window, api)
+    if not _present(window, api):
+        return
     # Страница ещё грузится — всё это сделает её ready.
     if not on_screen and api.ready.is_set():
         api.refresh(full=True)

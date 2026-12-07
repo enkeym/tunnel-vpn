@@ -598,6 +598,56 @@ class _NetEvent:
         return self
 
 
+def test_закрытие_прерывает_первый_показ_до_возврата_на_экран(monkeypatch):
+    api, calls, shown = _api(monkeypatch)
+    win = _parked(shown)
+    api._home, api.hidden = (440, 180), True
+    api.ready.set()
+    win.native.FormClosing = _NetEvent()
+    win.native.Hide = lambda: shown.append("hide")
+    monkeypatch.setitem(sys.modules, "System.Windows.Forms",
+                        types.SimpleNamespace(CloseReason=types.SimpleNamespace(
+                            UserClosing="user")))
+    window._hide_on_close(win, api)
+    [closing] = win.native.FormClosing.handlers
+    args = types.SimpleNamespace(CloseReason="user", Cancel=False)
+    raised = []
+    monkeypatch.setattr(window, "_to_front", lambda _win: raised.append(True))
+    monkeypatch.setattr(api.painted, "wait", lambda _timeout: closing(None, args))
+
+    window._show(win, api)
+
+    assert args.Cancel and api.hidden
+    assert api._home == (440, 180)
+    assert win.native.Location == (52, 52)
+    assert api.painted.is_set()
+    assert not raised and not calls
+
+    monkeypatch.setattr(api.painted, "wait", lambda _timeout: True)
+    window._show(win, api)
+
+    assert not api.hidden and raised == [True]
+    assert win.native.Location == (440, 180)
+
+
+def test_поднятие_формы_после_закрытия_не_показывает_её_снова(monkeypatch):
+    win = _parked([])
+    form = win.native
+    form.Visible = True
+    form.Handle = types.SimpleNamespace(ToInt32=lambda: 7)
+    user32 = _User32()
+    monkeypatch.setattr(window, "_user32", lambda: (user32, _kernel))
+
+    def invoke(action):
+        form.Visible = False
+        action()
+
+    form.Invoke = invoke
+    window._to_front(win)
+
+    assert user32.calls == []
+
+
 def test_умерший_webview2_завершает_окно_кодом_для_трея(monkeypatch):
     """Без выхода окно с мёртвым WebView2 стояло чёрной рамкой."""
     exits = []
@@ -664,6 +714,76 @@ def test_смена_масштаба_экрана_завершает_окно_к
     for changed in events.DisplaySettingsChanged.handlers:
         changed(None, None)
     assert exits == [window.DPI_CHANGED_SHOWN]
+
+
+def test_расхождение_dpi_на_старте_перезапускает_окно_один_раз(monkeypatch):
+    exits = []
+    monkeypatch.setattr(window.os, "_exit", exits.append)
+    monkeypatch.setattr(window.threading, "Timer", _NowTimer)
+    events = types.SimpleNamespace(DisplaySettingsChanged=_NetEvent(),
+                                   UserPreferenceChanged=_NetEvent())
+    monkeypatch.setitem(sys.modules, "Microsoft.Win32",
+                        types.SimpleNamespace(SystemEvents=events))
+    monkeypatch.setattr(window, "_system_dpi", lambda: 192)
+    dpi = [96]
+    monkeypatch.setattr(window, "_primary_dpi", lambda: dpi[0])
+    monkeypatch.delenv("TUNNELVPN_DPI_RETRY", raising=False)
+    api = window.Api({})
+    api.hidden = True
+    monkeypatch.setattr(api, "_log", lambda _msg: None)
+
+    window._watch_dpi(api)
+
+    assert exits == [window.DPI_CHANGED]
+    monkeypatch.setenv("TUNNELVPN_DPI_RETRY", "1")
+    events.DisplaySettingsChanged = _NetEvent()
+    events.UserPreferenceChanged = _NetEvent()
+    api.hidden = False
+    window._watch_dpi(api)
+    assert exits == [window.DPI_CHANGED]
+
+    dpi[0] = 120
+    [changed] = events.DisplaySettingsChanged.handlers
+    changed(None, None)
+
+    assert exits == [window.DPI_CHANGED, window.DPI_CHANGED_SHOWN]
+
+
+def test_поздняя_смена_dpi_ловится_после_объединённых_событий(monkeypatch):
+    exits, pending = [], []
+
+    class Timer(_NowTimer):
+        def start(self):
+            pending.append(self.fn)
+
+    monkeypatch.setattr(window.os, "_exit", exits.append)
+    monkeypatch.setattr(window.threading, "Timer", Timer)
+    events = types.SimpleNamespace(DisplaySettingsChanged=_NetEvent(),
+                                   UserPreferenceChanged=_NetEvent())
+    monkeypatch.setitem(sys.modules, "Microsoft.Win32",
+                        types.SimpleNamespace(SystemEvents=events))
+    monkeypatch.setattr(window, "_system_dpi", lambda: 192)
+    dpi = [192]
+    monkeypatch.setattr(window, "_primary_dpi", lambda: dpi[0])
+    api = window.Api({})
+    monkeypatch.setattr(api, "_log", lambda _msg: None)
+    window._watch_dpi(api)
+
+    while pending:
+        pending.pop(0)()
+    [display_changed] = events.DisplaySettingsChanged.handlers
+    [preference_changed] = events.UserPreferenceChanged.handlers
+    display_changed(None, None)
+    preference_changed(None, None)
+    assert len(pending) == 1
+
+    pending.pop(0)()
+    assert not exits and len(pending) == 1
+    dpi[0] = 96
+    pending.pop(0)()
+
+    assert exits == [window.DPI_CHANGED_SHOWN]
+    assert not pending
 
 
 class _NoThread:
