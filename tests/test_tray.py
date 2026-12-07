@@ -35,15 +35,17 @@ def _live(**kw):
     return types.SimpleNamespace(pid=42, poll=lambda: None, **kw)
 
 
-def _launches(monkeypatch, code=0, once=False):
+def _launches(monkeypatch, code=0, once=False, dpi_flags=None):
     """Подменённый Popen: команды запусков; процесс сразу выходит с code.
 
     once — с code выходит только первый, остальные с 0.
     """
     launched = []
 
-    def popen(cmd, **_kw):
+    def popen(cmd, **kw):
         launched.append(cmd)
+        if dpi_flags is not None:
+            dpi_flags.append((kw.get("env") or {}).get(tray.window.DPI_RETRY_ENV))
         rc = code if not once or len(launched) == 1 else 0
         return types.SimpleNamespace(pid=7, poll=lambda: rc, wait=lambda: rc)
     monkeypatch.setattr(subprocess, "Popen", popen)
@@ -161,28 +163,38 @@ def test_прогретое_окно_с_умершим_webview2_прогрева
 
 def test_показанное_окно_с_умершим_webview2_открывается_снова(monkeypatch):
     monkeypatch.setattr(tray, "WEBVIEW_DIED_GAP", 0)
-    launched = _launches(monkeypatch, code=tray.window.WEBVIEW_DIED_SHOWN, once=True)
+    dpi_flags = []
+    launched = _launches(monkeypatch, code=tray.window.WEBVIEW_DIED_SHOWN,
+                         once=True, dpi_flags=dpi_flags)
 
     tray.Tray()._open_window()
     assert _settle(launched, 2) == 2
     assert not any("--hidden" in cmd for cmd in launched)
+    assert dpi_flags == [None, None]
 
 
 def test_окно_после_смены_масштаба_пересоздаётся_каким_было(monkeypatch):
     """Без паузы WEBVIEW_DIED_GAP: окно выходит только на смену экрана."""
-    launched = _launches(monkeypatch, code=tray.window.DPI_CHANGED_SHOWN, once=True)
+    dpi_flags = []
+    monkeypatch.setenv(tray.window.DPI_RETRY_ENV, "1")
+    launched = _launches(monkeypatch, code=tray.window.DPI_CHANGED_SHOWN,
+                         once=True, dpi_flags=dpi_flags)
 
     tray.Tray()._open_window()
     assert _settle(launched, 2) == 2
     assert not any("--hidden" in cmd for cmd in launched)
+    assert dpi_flags == [None, "1"]
 
 
 def test_прогретое_окно_после_смены_масштаба_прогревается_снова(monkeypatch):
-    launched = _launches(monkeypatch, code=tray.window.DPI_CHANGED, once=True)
+    dpi_flags = []
+    launched = _launches(monkeypatch, code=tray.window.DPI_CHANGED,
+                         once=True, dpi_flags=dpi_flags)
 
     tray.Tray()._warm()
     assert _settle(launched, 2) == 2
     assert all("--hidden" in cmd for cmd in launched)
+    assert dpi_flags == [None, "1"]
 
 
 def test_окно_умершее_сразу_после_старта_не_перезапускается(monkeypatch):

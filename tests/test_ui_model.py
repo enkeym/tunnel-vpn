@@ -86,6 +86,73 @@ def _card(status, tunnel, action="cardState(tun, state, model(state))"):
     return json.loads(done.stdout)
 
 
+def test_свёрнутые_запасные_строки_обновляются_только_при_раскрытии():
+    tunnel = {**TUNNEL, "mode": "list", "confs": ["nl.conf", "de.conf", "fr.conf"]}
+    result = _card(_status(up=False), tunnel, """(() => {
+  let writes = 0;
+  const noop = () => {};
+  Object.assign(globalThis, {
+    POP: null, ibtn: el, orb: el, busyNow: () => false,
+    wanted: (key, current) => WANT.get(key)?.val ?? current,
+    plural: (count, words) => `${count} ${words[0]}`,
+    setKind: noop, setOrb: noop, setIcon: noop, show: noop, setDisabled: noop,
+    setText: (node, text) => { node.textContent = text; },
+    setAttr: (node, key, value) => { node[key] = value; },
+    setTip: (node, text) => { node.tip = text; },
+    reconcile(box, configs, key, create, update) {
+      const previous = new Map(box.children.map(row => [row.dataset.key, row]));
+      box.children = configs.map(config => {
+        const id = key(config);
+        const row = previous.get(id) || create(config);
+        row.dataset.key = id;
+        update(row, config);
+        writes++;
+        return row;
+      });
+    },
+  });
+  state.tunnels = [tun];
+  const card = makeCard();
+  const list = card._r.list;
+  list.children = [];
+  list.replaceChildren = () => { list.children = []; };
+  const paint = () => paintCard(card, tun, state, model(state));
+  const order = () => list.children.map(row => row.dataset.key);
+  paint();
+  const initiallyHidden = writes;
+  OPEN.add(tun.id);
+  paint();
+  const oldRows = list.children;
+  OPEN.delete(tun.id);
+  const before = writes;
+  tun.active = 'fr.conf';
+  tun.tests = {'de.conf': {result: 'up', answer: '42 мс'}};
+  paint();
+  const collapsed = {writes: writes - before, kept: list.children === oldRows};
+  OPEN.add(tun.id);
+  paint();
+  const reopened = {order: order(), active: list.children[0]._r.pick['aria-checked'],
+                    answer: list.children[2]._r.stateText.textContent};
+  tun.confs = ['fr.conf'];
+  paint();
+  const single = order();
+  OPEN.delete(tun.id);
+  tun.active = '';
+  tun.confs = ['nl.conf', 'de.conf'];
+  paint();
+  return {initiallyHidden, collapsed, reopened, single, automatic: order()};
+})()""")
+
+    assert result == {
+        "initiallyHidden": 0,
+        "collapsed": {"writes": 0, "kept": True},
+        "reopened": {"order": ["fr.conf", "nl.conf", "de.conf"],
+                     "active": "true", "answer": "42 мс"},
+        "single": [],
+        "automatic": ["nl.conf", "de.conf"],
+    }
+
+
 def test_ожидание_применения_ограничено_и_поздний_ответ_не_возвращает_его():
     result = _card(_status(), TUNNEL, """(() => {
   const timers = [];

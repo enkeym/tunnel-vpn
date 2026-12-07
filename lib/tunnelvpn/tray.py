@@ -766,7 +766,7 @@ class Tray:
                 return
             self._launch_window(hidden=True)
 
-    def _launch_window(self, hidden, retry=True):
+    def _launch_window(self, hidden, retry=True, *, dpi_retry=False):
         """Новый процесс окна. Только под _window_lock."""
         import subprocess
         import sys
@@ -806,8 +806,13 @@ class Tray:
                       "a", encoding="utf-8", errors="replace")
         except OSError:
             log = subprocess.DEVNULL
+        env = os.environ.copy()
+        if dpi_retry:
+            env[window.DPI_RETRY_ENV] = "1"
+        else:
+            env.pop(window.DPI_RETRY_ENV, None)
         proc = subprocess.Popen(
-            cmd, stdout=log, stderr=log,
+            cmd, stdout=log, stderr=log, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self._window_proc = proc
         threading.Thread(target=self._watch_window, args=(proc, hidden, retry),
@@ -829,18 +834,19 @@ class Tray:
         """
         started = time.monotonic()
         code = proc.wait()
+        dpi_retry = code in (window.DPI_CHANGED, window.DPI_CHANGED_SHOWN)
         if code == window.READY_LOST and not hidden and retry:
             hidden, retry = False, False
         elif (code in (window.WEBVIEW_DIED, window.WEBVIEW_DIED_SHOWN)
               and time.monotonic() - started >= WEBVIEW_DIED_GAP):
             hidden, retry = code == window.WEBVIEW_DIED, True
-        elif code in (window.DPI_CHANGED, window.DPI_CHANGED_SHOWN):
+        elif dpi_retry:
             hidden, retry = code == window.DPI_CHANGED, True
         else:
             return
         with self._window_lock:
             if self._window_proc is proc and not self.stop_event.is_set():
-                self._launch_window(hidden=hidden, retry=retry)
+                self._launch_window(hidden=hidden, retry=retry, dpi_retry=dpi_retry)
 
     def on_quit(self):
         """Выключает VPN и закрывает значок — в обеих версиях.

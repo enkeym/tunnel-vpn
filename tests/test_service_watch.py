@@ -3452,7 +3452,7 @@ def test_ручное_включение_резервы_перебирает(mon
     monkeypatch.setattr(core, "_spares",
                         lambda tid, *a, **k: ({"id": tid, "name": "Личный",
                                                "active": "a", "proto": "wg"}, ["b"]))
-    monkeypatch.setattr(core, "_spare_works", lambda tid: False)
+    monkeypatch.setattr(core, "_spare_works", lambda tid, **kwargs: False)
     monkeypatch.setattr(core, "_try_spares",
                         lambda *args, **kwargs: tried.append("перебор")
                         or {"ok": False, "error": "нет"})
@@ -3461,6 +3461,43 @@ def test_ручное_включение_резервы_перебирает(mon
     core._spare_check(core._spare_cmd)
 
     assert tried == ["перебор"]
+
+
+@pytest.mark.parametrize("out, started, previous, expected", [
+    (HOME_VIA, 100.0, {}, 0),
+    (HOME_VIA, 100.0, {"check_gen": -1}, 1),
+    (HOME_VIA, 100.0, {"check_at": 200.0 - probe.NET_TTL - 1}, 1),
+    (HOME_VIA, 190.0, {"check_at": 189.0}, 1),
+    (HOME_VIA, 100.0, {"exit_state": "direct"}, 1),
+    (HOME_VIA, 100.0, {"exit_is_peer": False}, 1),
+    (buildconfig.DIRECT_TAG, 100.0, {}, 1),
+])
+def test_ранняя_проверка_резерва_переиспользует_только_свежий_выход(
+        monkeypatch, out, started, previous, expected):
+    core = _core(monkeypatch)
+    core.tunnel.out = out
+    core.tunnel.delay_ms = 25
+    core.tunnel.home.started = started
+    monkeypatch.setattr(service.time, "monotonic", lambda: 200.0)
+    monkeypatch.setattr(core, "_spares", lambda tid: ({"id": tid}, ["backup"]))
+    p = core.prober
+    p.set(out=HOME_VIA)
+    confirmed = {"exit_state": "tunnel", "exit_is_peer": True, "check_at": 200.0}
+    p.set(**({"check_gen": p.route_gen()} | confirmed | previous))
+    remeasure = p.remeasure
+    calls = []
+
+    def confirm():
+        calls.append(p.route_gen())
+        remeasure()
+        p.set(check_gen=p.route_gen(), **confirmed)
+
+    monkeypatch.setattr(p, "remeasure", confirm)
+
+    core._spare_check(core._cmd)
+
+    assert len(calls) == expected
+    assert p.net_fresh() and core.tunnel.out == HOME_VIA
 
 
 def test_команда_start_включает_перебор(monkeypatch):

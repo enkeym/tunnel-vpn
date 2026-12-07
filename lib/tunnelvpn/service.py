@@ -2880,7 +2880,7 @@ class Core:
         return t, sorted(names, key=lambda name: rank.get(
             tests.get(name, {}).get("result"), 1))
 
-    def _spare_works(self, tid):
+    def _spare_works(self, tid, *, reuse_confirmation=False):
         began = time.monotonic()
         side = next((s for s in self.tunnel.sides if s.tid == tid), None)
         if side is None or not side.alive():
@@ -2892,6 +2892,11 @@ class Core:
             command = self._cmd
             started = side.started
             deadline = time.monotonic() + SPARE_VERIFY_BUDGET
+
+            def cancelled():
+                return (self.tunnel.cancel.is_set() or self.prober.stop_event.is_set()
+                        or command != self._cmd or side.started != started)
+
             while side.alive():
                 now = time.monotonic()
                 if now >= deadline:
@@ -2903,8 +2908,7 @@ class Core:
                     3000, int(max(min(left, deadline - now), 0.5) * 1000)))
                 ms = self.tunnel.delay(tag, timeout_ms=timeout_ms,
                                        deadline=deadline)
-                if (self.tunnel.cancel.is_set() or self.prober.stop_event.is_set()
-                        or command != self._cmd or side.started != started):
+                if cancelled():
                     return False
                 now = time.monotonic()
                 if now >= deadline:
@@ -2912,11 +2916,20 @@ class Core:
                              f"{SPARE_VERIFY_BUDGET:.0f} с — беру следующий")
                     return False
                 if ms is not None:
-                    if (self.tunnel.out_now(deadline=deadline) != tag
-                            and not self.tunnel.set_out(tag, deadline=deadline)):
+                    gen = self.prober.route_gen()
+                    out = self.tunnel.out_now(deadline=deadline)
+                    if out != tag and not self.tunnel.set_out(tag, deadline=deadline):
                         self.log("!! не удалось перевести выход на резерв — "
                                  "оставляю защиту")
                         return False
+                    if reuse_confirmation and out == tag:
+                        st = self.prober.snapshot()
+                        if (st.get("out") == tag and st.get("check_gen") == gen
+                                and (st.get("check_at") or 0) >= started
+                                and self._user_path_ok(st) and self.prober.route_gen() == gen
+                                and side is self.tunnel.main and side.alive()
+                                and not cancelled() and time.monotonic() < deadline):
+                            return True
                     self.prober.set(out=tag, exit_state="unknown",
                                     exit_is_peer=False)
                     self.prober.remeasure()
@@ -2929,10 +2942,7 @@ class Core:
                                      f"следующий")
                             return False
                         st = self.prober.snapshot()
-                        if (self.tunnel.cancel.is_set()
-                                or self.prober.stop_event.is_set()
-                                or command != self._cmd
-                                or side.started != started):
+                        if cancelled():
                             return False
                         if self._user_path_ok(st):
                             if time.monotonic() >= deadline:
@@ -3047,7 +3057,7 @@ class Core:
                 or self.prober.stop_event.is_set()):
             return
         keep, names = self._spares(main.tid)
-        if keep is None or not names or self._spare_works(main.tid):
+        if keep is None or not names or self._spare_works(main.tid, reuse_confirmation=True):
             return
         result = self._try_spares_marked(
             main.tid, self._take_spare,
