@@ -187,7 +187,7 @@ const installing = (status, pct, extra = '') => inner(
 const dialog = (title, html, foot) =>
   ({title, kind: 'dlg', html: `${html}<div class="foot">${foot}</div>`});
 
-// Страницы раздела 3 ТЗ. id — параметр ?page=.
+// Страницы мастера установки. id — параметр ?page=.
 const PAGES = {
   // 3.1 — проверки до первой страницы
   'arm64': dialog('Установка — TunnelVPN',

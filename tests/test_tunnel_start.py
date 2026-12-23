@@ -740,8 +740,8 @@ def test_перезапуск_туннеля_не_трогает_остальн�
     assert tun.start() == ""
     side, other = _side(tun, which), _side(tun, rest)
     main, old, other_proc = tun.proc, side.proc, other.proc
-    # DNS изнутри туннеля отдал бы другой адрес: 7 октября в офисе корп-имя
-    # так стало внешним адресом, и корп час перезапускался впустую.
+    # DNS изнутри туннеля отдал бы другой адрес: корп-имя стало бы внешним,
+    # и корп перезапускался бы вхолостую.
     for name in ("refresh_peer", "resolve_peer", "peer_host"):
         monkeypatch.setattr(buildconfig, name, lambda *a, **kw: "203.0.113.99",
                             raising=False)

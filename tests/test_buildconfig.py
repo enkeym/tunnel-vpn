@@ -925,7 +925,7 @@ def test_туннель_без_конфига_в_полной_сборке_за�
 
 def test_заглушка_после_туннеля_с_dns(build, tmp_path):
     """Туннель без .conf после туннеля с DNS: DNS соседа не подменяет dns
-    прошлой сборки — 15.10.2026 включение падало на «'tuple' object has no
+    прошлой сборки — иначе включение падает на «'tuple' object has no
     attribute 'get'», когда t2 с DNS шёл в tunnels.json раньше пустого t1."""
     first, _ = build(THREE)
     data = tunnels.validate({"tunnels": THREE})
@@ -939,8 +939,8 @@ def test_заглушка_после_туннеля_с_dns(build, tmp_path):
 
 
 def test_первый_conf_с_dns_в_выключенный_туннель_на_лету(build, tmp_path):
-    """15.10.2026: после старта службы t1 без .conf собран заглушкой без DNS, и
-    первый .conf с DNS = в выключенный t1 спрашивал «Переподключить?». DNS
+    """После старта службы t1 без .conf собран заглушкой без DNS, и первый
+    .conf с DNS в выключенный t1 спрашивает «Переподключить?». DNS
     выключенного попадает в основной при включении — тогда полный."""
     off = tunnels.validate({"tunnels": [dict(THREE[0], enabled=False), *THREE[1:]]})
     confs = {tid: _write(tmp_path, f"{tid}.conf", CONFS[tid]) for tid in ("lab", "home")}
@@ -1182,8 +1182,8 @@ def test_dns_вход_для_пиров_на_лету_тот_же(build, tmp_pat
 
 def test_удалённый_conf_на_ходу_оставляет_заглушку(build, tmp_path):
     """Правка конфига туннеля «по списку» через удаление и возврат .conf не
-    роняет tun с основным: 14 октября так рвался личный. Socks и DNS туннеля
-    остаются, rule-set пустые, бокового и процесса нет."""
+    роняет tun с основным. Socks и DNS туннеля остаются, rule-set пустые,
+    бокового и процесса нет."""
     main, _ = build(THREE)
     data = tunnels.validate({"tunnels": THREE})
     confs = {tid: _write(tmp_path, f"{tid}-2.conf", CONFS[tid]) for tid in ("lab", "home")}

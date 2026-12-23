@@ -1,12 +1,14 @@
 # TunnelVPN
 
-Windows-приложение для управления несколькими сетевыми туннелями, раздельной маршрутизацией и состоянием подключения.
+Run multiple VPN tunnels side by side on Windows. Send work traffic through one tunnel, route selected sites through another, and keep everything else on your default connection.
 
-**Стек:** Python, Rust (Happ bridge), Windows Service, WebView2, sing-box, PowerShell, GitHub Actions.
+**Python · Rust · Windows Service · WebView2 · sing-box · PowerShell**
 
-[Релизы и установщики](https://github.com/enkeym/tunnel-vpn/releases) · [Тесты](tests/) · [Лицензия](LICENSE)
+[Download for Windows](https://github.com/enkeym/tunnel-vpn/releases) · [Tests](tests/) · [License](LICENSE) · [Руководство на русском](#руководство-на-русском)
 
-## Архитектура
+## How it works
+
+The Windows service owns the tunnels, routing table and DNS settings. The tray, desktop window and CLI all talk to that service, so closing the window leaves connections running. A separate sing-box process handles each tunnel.
 
 ```mermaid
 flowchart TD
@@ -17,7 +19,17 @@ flowchart TD
     T --> W
 ```
 
-Реализация приложения отделена от сетевого движка sing-box и сторонних интеграций. Ниже — подробное руководство и ограничения.
+## Getting started
+
+1. Download the installer from [Releases](https://github.com/enkeym/tunnel-vpn/releases). Installation requires administrator access on 64-bit Windows.
+2. Import a WireGuard or AmneziaWG profile. Check connectivity with one tunnel before adding a second.
+3. Select which networks or domains should use each tunnel. Check the routing rules and connection log in the desktop window.
+
+The optional kill switch applies while the VPN is active. It does not protect traffic after you turn the VPN off.
+
+For development, see the [local setup](docs/dev/run.md), [test guide](docs/dev/testing.md) and [installer documentation](docs/dev/install.md). Windows integration checks cover the service, tray and networking behavior that unit tests cannot reproduce.
+
+## Руководство на русском
 
 Несколько туннелей WireGuard и AmneziaWG одновременно на Windows. Рабочая сеть
 идёт в свой туннель, выбранные сайты — в свой, всё остальное — в основной

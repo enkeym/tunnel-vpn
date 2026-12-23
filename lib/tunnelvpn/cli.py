@@ -133,7 +133,7 @@ def _call(op, **payload):
 
 def _apply(reply=None):
     """Выбранный конфиг — сразу на живой VPN: служба перезапускает только
-    процесс туннеля, у которого он сменился (решение #14)."""
+    процесс туннеля, у которого он сменился."""
     r = _call("apply") if reply is None else reply
     if not r.get("ok"):
         print(f"не вышло: {r.get('error')}")

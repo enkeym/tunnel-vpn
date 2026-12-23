@@ -362,7 +362,7 @@ class Tray:
         sig = self._menu_sig()
         if sig == self._last_menu_sig:
             return
-        # Порядок tunnels.json, как в окне: на маршрут он не влияет (решение #16).
+        # Порядок tunnels.json, как в окне: на маршрут он не влияет.
         ids = tuple(t["id"] for t in self.status.get("tunnels") or [])
         offer = self._shown_offer()
         if self._menu_open:
