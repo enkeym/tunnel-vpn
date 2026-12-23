@@ -1,5 +1,24 @@
 # TunnelVPN
 
+Windows-приложение для управления несколькими сетевыми туннелями, раздельной маршрутизацией и состоянием подключения.
+
+**Стек:** Python, Rust (Happ bridge), Windows Service, WebView2, sing-box, PowerShell, GitHub Actions.
+
+[Релизы и установщики](https://github.com/enkeym/tunnel-vpn/releases) · [Тесты](tests/) · [Лицензия](LICENSE)
+
+## Архитектура
+
+```mermaid
+flowchart TD
+    UI[Window / Tray / CLI] --> S[Windows service]
+    S --> R[Routing and network guards]
+    S --> T[sing-box tunnels]
+    R --> W[Windows networking]
+    T --> W
+```
+
+Реализация приложения отделена от сетевого движка sing-box и сторонних интеграций. Ниже — подробное руководство и ограничения.
+
 Несколько туннелей WireGuard и AmneziaWG одновременно на Windows. Рабочая сеть
 идёт в свой туннель, выбранные сайты — в свой, всё остальное — в основной
 туннель или напрямую. Под капотом [sing-box](https://sing-box.sagernet.org) —
